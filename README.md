@@ -20,19 +20,11 @@ help pages, and docker's argument-count errors. Options that would change
 what the container does are refused with a stated reason instead of being
 ignored.
 
-> **Fork status.** This is `sulinivan/udocker`, a personal fork of
-> [indigo-dc/udocker](https://github.com/indigo-dc/udocker). Development
-> happens on `master-fork`, this fork's default branch. `master` mirrors
-> upstream and is not pushed to; `build-and-fixes` is frozen as the head of
-> [PR #461](https://github.com/indigo-dc/udocker/pull/461). On top of that PR
-> the fork adds a self-contained `setup.py` installer, a Dockerfile builder
-> with a layer cache, `udocker compose`, named volumes, registry v2 push, the
-> detached container lifecycle, `commit`/`cp`/`history`, and the extra
-> commands (`top`, `stats`, `diff`, `port`, `system`, `prune`). It also
-> targets drop-in Docker CLI compatibility: command groups, docker-style
-> `--help` pages, and docker-shaped `ps`/`images` output. Features that need
-> root or a daemon are excluded. The manuals under `docs/` describe the
-> upstream tool.
+> **Fork status.** This is `sulinivan/udocker`, a personal fork of [indigo-dc/udocker](https://github.com/indigo-dc/udocker). 
+> Development is carried out in `master-fork`, the default branch for this fork.
+>  `master` is a mirror copy of the main repository and is not updated. 
+> During development, I used DeepSeek-V4.1-Flash-1017. 
+> For my tasks, the current version is sufficient, and I don’t plan to develop it further for now.
 
 ## Install
 
@@ -182,18 +174,18 @@ comes from `UDOCKER_DEFAULT_EXECUTION_MODE` when set; otherwise from the
 architecture: P1 on x86, x86_64 and arm64, P2 on arm, and R1 on ppc64le and
 on unknown architectures.
 
-| Mode | Mechanism |
-|---|---|
-| P1 | PRoot with seccomp filtering |
-| P2 | PRoot without seccomp |
-| F1 | fakechroot through direct loader invocation |
-| F2 | fakechroot with a protected environment and modified `ld.so` |
-| F3 | fakechroot with ELF headers patched in the container |
-| F4 | like F3, plus dynamic patching of newly created executables |
-| R1 | rootless runc, or crun when runc is absent |
-| R2 | PRoot root emulation on top of runc |
-| R3 | like R2, with PRoot acceleration disabled |
-| S1 | Singularity or Apptainer from `PATH` |
+| Mode | Mechanism                                                     |
+| ---- | ------------------------------------------------------------- |
+| P1   | PRoot with seccomp filtering                                  |
+| P2   | PRoot without seccomp                                         |
+| F1   | fakechroot through direct loader invocation                   |
+| F2   | fakechroot with a protected environment and modified`ld.so` |
+| F3   | fakechroot with ELF headers patched in the container          |
+| F4   | like F3, plus dynamic patching of newly created executables   |
+| R1   | rootless runc, or crun when runc is absent                    |
+| R2   | PRoot root emulation on top of runc                           |
+| R3   | like R2, with PRoot acceleration disabled                     |
+| S1   | Singularity or Apptainer from`PATH`                         |
 
 R modes need a kernel with unprivileged user namespaces. S1 needs a host
 installation of Singularity or Apptainer; udocker does not ship it.
@@ -384,7 +376,7 @@ See [CITING.md](CITING.md). When citing udocker please use:
   Luís Alves, João Martins, João Pina, Alvaro López-García, Pablo Orviz,
   Enabling rootless Linux Containers in multi-user environments: The udocker
   tool, Computer Physics Communications, Available online 6 June 2018,
-  ISSN 0010-4655, <https://doi.org/10.1016/j.cpc.2018.05.021>
+  ISSN 0010-4655, [https://doi.org/10.1016/j.cpc.2018.05.021](https://doi.org/10.1016/j.cpc.2018.05.021)
 
 ## Licensing
 
@@ -394,20 +386,20 @@ licenses of the external tools and libraries packaged with udocker.
 
 ## Acknowledgements
 
-* Docker <https://www.docker.com/>
-* PRoot <https://proot-me.github.io/>
-* Fakechroot <https://github.com/dex4er/fakechroot/wiki>
-* Patchelf <https://github.com/NixOS/patchelf>
-* runC <https://runc.io/>
-* crun <https://github.com/containers/crun>
-* Singularity <https://www.sylabs.io/>
-* Open Container Initiative <https://www.opencontainers.org/>
-* INDIGO DataCloud <https://www.indigo-datacloud.eu>
-* DEEP-Hybrid-DataCloud <https://deep-hybrid-datacloud.eu>
-* EOSC-hub <https://eosc-hub.eu>
-* EGI-ACE <https://www.egi.eu/projects/egi-ace/>
-* EOSC-Synergy <https://www.eosc-synergy.eu/>
-* DT-Geo <https://dtgeo.eu/>
+* Docker [https://www.docker.com/](https://www.docker.com/)
+* PRoot [https://proot-me.github.io/](https://proot-me.github.io/)
+* Fakechroot [https://github.com/dex4er/fakechroot/wiki](https://github.com/dex4er/fakechroot/wiki)
+* Patchelf [https://github.com/NixOS/patchelf](https://github.com/NixOS/patchelf)
+* runC [https://runc.io/](https://runc.io/)
+* crun [https://github.com/containers/crun](https://github.com/containers/crun)
+* Singularity [https://www.sylabs.io/](https://www.sylabs.io/)
+* Open Container Initiative [https://www.opencontainers.org/](https://www.opencontainers.org/)
+* INDIGO DataCloud [https://www.indigo-datacloud.eu](https://www.indigo-datacloud.eu)
+* DEEP-Hybrid-DataCloud [https://deep-hybrid-datacloud.eu](https://deep-hybrid-datacloud.eu)
+* EOSC-hub [https://eosc-hub.eu](https://eosc-hub.eu)
+* EGI-ACE [https://www.egi.eu/projects/egi-ace/](https://www.egi.eu/projects/egi-ace/)
+* EOSC-Synergy [https://www.eosc-synergy.eu/](https://www.eosc-synergy.eu/)
+* DT-Geo [https://dtgeo.eu/](https://dtgeo.eu/)
 * LIP [https://www.lip.pt](https://www.lip.pt/?section=home&page=homepage&lang=en)
 * INCD [https://www.incd.pt](https://www.incd.pt/?lang=en)
 

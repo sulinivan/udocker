@@ -35,7 +35,8 @@ class CommonLocalFileApi(object):
         if filepath.endswith("json") or \
                 (linkname and linkname.endswith("json")):
             target_file = self.localrepo.layersdir + '/' + layer_id + ".json"
-        elif filepath.endswith("layer.tar") or is_blob:
+        elif filepath.endswith(("layer.tar", ".tar", ".tar.gz", ".tgz")) \
+                or is_blob:
             target_file = self.localrepo.layersdir + '/' + layer_id + ".layer"
         else:
             return False

@@ -1220,7 +1220,42 @@ class DockerLocalFileAPI(CommonLocalFileApi):
                     else:
                         Msg().out("Info: warning: unknown file in layer:",
                                   f_path, l=Msg.WAR)
+        if not structure["repolayers"]:
+            self._load_flat_manifest(structure, tmp_imagedir)
         return structure
+
+    def _load_flat_manifest(self, structure, tmp_imagedir):
+        """Fill the structure from the flat manifest of docker 28+
+
+        Newer docker writes every blob as a top level file instead of
+        the per layer directories of the older format: the config as
+        sha256:<hex>, the layers as <hex>.tar.gz. The layers keep their
+        manifest order, which is the chain the repository needs, and a
+        digest repeated in one image stays a single blob.
+        """
+        manifest = structure.get("manifest")
+        if not isinstance(manifest, list):
+            return
+        structure["flat"] = True
+        for item in manifest:
+            if not isinstance(item, dict):
+                continue
+            config = str(item.get("Config") or "")
+            config_path = os.path.join(tmp_imagedir, config)
+            if config and os.path.exists(config_path):
+                structure["repoconfigs"][config] = {
+                    "json": self.localrepo.load_json(config_path),
+                    "json_f": config_path,
+                }
+            for layer_name in item.get("Layers") or []:
+                layer_path = os.path.join(tmp_imagedir, str(layer_name))
+                if not os.path.exists(layer_path):
+                    continue
+                layer_id = os.path.basename(layer_path).split(".", 1)[0]
+                if layer_id not in structure["repolayers"]:
+                    structure["repolayers"][layer_id] = {
+                        "VERSION": "1.0", "layer_f": layer_path,
+                    }
 
     def _find_top_layer_id(self, structure, my_layer_id=""):
         """Find the top layer within a Docker image"""
@@ -1276,8 +1311,49 @@ class DockerLocalFileAPI(CommonLocalFileApi):
                     return (repotag["Config"], layers)
         return ("", [])
 
+    def _load_flat_image(self, structure, imagerepo, tag):
+        """Load one image of a flat manifest, layers in manifest order
+
+        Manifest order is base to top and is the only reliable chain
+        (a digest can repeat inside one image, so parent links cannot
+        express it). The repository ancestry is top to base, as docker
+        writes it; repeated digests are kept in the ancestry and the
+        blob is stored once.
+        """
+        imagetag = imagerepo + ':' + tag
+        entry = None
+        for item in structure.get("manifest") or []:
+            if imagetag in (item.get("RepoTags") or []):
+                entry = item
+                break
+        if entry is None:
+            Msg().err("Error: image not found in manifest:", imagetag)
+            return []
+        config = str(entry.get("Config") or "")
+        config_json = structure["repoconfigs"].get(config, {}).get("json")
+        if not config_json:
+            Msg().err("Error: image config not found:", config)
+            return []
+        self.localrepo.save_json("container.json", config_json)
+        layer_ids = []
+        added = set()
+        for layer_name in entry.get("Layers") or []:
+            layer_id = os.path.basename(str(layer_name)).split(".", 1)[0]
+            layer_ids.append(layer_id)
+            if layer_id in added:
+                continue
+            layer_file = str(structure["repolayers"][layer_id]["layer_f"])
+            if not self._move_layer_to_v1repo(layer_file, layer_id):
+                Msg().err("Error: copying layer file", layer_file, l=Msg.VER)
+                return []
+            added.add(layer_id)
+        self.localrepo.save_json("ancestry", list(reversed(layer_ids)))
+        return [imagetag]
+
     def _load_image_step2(self, structure, imagerepo, tag):
         """Load a container image into a repository mimic docker load"""
+        if structure.get("flat"):
+            return self._load_flat_image(structure, imagerepo, tag)
         imagetag = imagerepo + ':' + tag
         (json_config_file, layers) = self._get_from_manifest(structure, imagetag)
         Msg().out("Debug: json config file ->", json_config_file, l=Msg.DBG)
@@ -1317,6 +1393,16 @@ class DockerLocalFileAPI(CommonLocalFileApi):
                         loaded_repositories.extend(loaded_repo)
         return loaded_repositories
 
+    @staticmethod
+    def _split_repotag(name):
+        """Split a manifest RepoTags entry into (repository, tag)"""
+        text = str(name).strip()
+        if "@" in text:
+            text = text.split("@", 1)[0]
+        if ":" in text.rsplit("/", 1)[-1]:
+            return tuple(text.rsplit(":", 1))
+        return (text, "latest")
+
     def load(self, tmp_imagedir, imagerepo=None, tag=None):
         """Load a Docker file created with docker save, mimic Docker
         load. The file is a tarball containing several layers, each
@@ -1330,6 +1416,12 @@ class DockerLocalFileAPI(CommonLocalFileApi):
             return []
         if "repositories" in structure and structure["repositories"]:
             repositories = self._load_repositories(structure)
+        elif isinstance(structure.get("manifest"), list) and not imagerepo:
+            repositories = []
+            for repotag in structure["manifest"]:
+                for name in repotag.get("RepoTags") or []:
+                    (repo, tag) = self._split_repotag(name)
+                    repositories.extend(self._load_image(structure, repo, tag))
         else:
             if not imagerepo:
                 imagerepo = Unique().imagename()
