@@ -4,6 +4,7 @@
 udocker unit tests: docker --ulimit parsing and application
 """
 
+import os
 import resource
 from unittest import TestCase, main
 
@@ -47,6 +48,32 @@ class UlimitsTestCase(TestCase):
             ulimits.apply(["nofile=64:%d" % (ulimits.UNLIMITED,)])
         with self.assertRaises(ValueError):
             ulimits.apply(["nofile=128:64"])
+
+
+    def test_05_parse_size(self):
+        """Test05 docker memory sizes become bytes"""
+        self.assertEqual(ulimits.parse_size("1024"), 1024)
+        self.assertEqual(ulimits.parse_size("512m"), 512 * 1024 ** 2)
+        self.assertEqual(ulimits.parse_size("1.5g"), int(1.5 * 1024 ** 3))
+        self.assertEqual(ulimits.parse_size("64K"), 64 * 1024)
+        for size in ("", "x", "0", "-1", "1x"):
+            with self.assertRaises(ValueError):
+                ulimits.parse_size(size)
+
+    def test_06_prlimit(self):
+        """Test06 another process limits can be read and lowered"""
+        limit = resource.RLIMIT_NOFILE
+        (soft, hard) = ulimits.prlimit(os.getpid(), "nofile")
+        self.assertEqual((soft, hard), resource.getrlimit(limit))
+        lowered = min(soft, 256)
+        try:
+            ulimits.prlimit(os.getpid(), "nofile", soft=lowered)
+            self.assertEqual(resource.getrlimit(limit)[0], lowered)
+        finally:
+            ulimits.prlimit(os.getpid(), "nofile", soft=soft)
+        self.assertEqual(resource.getrlimit(limit), (soft, hard))
+        with self.assertRaises(ValueError):
+            ulimits.prlimit(os.getpid(), "nofile", soft=hard + 1)
 
 
 if __name__ == '__main__':

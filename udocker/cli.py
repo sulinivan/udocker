@@ -13,34 +13,44 @@ import shutil
 import socket
 import time
 import calendar
+import ctypes
 import threading
 from getpass import getpass
 
 from udocker import __version__
+
+API_VERSION = "1.44"
+MIN_API_VERSION = "1.24"
 from udocker.config import Config
 from udocker.msg import Msg
+from udocker import help as help_page
 from udocker.docker import DockerIoAPI
 from udocker.localfile import LocalFileAPI
 from udocker.helper.keystore import KeyStore
 from udocker.helper.hostinfo import HostInfo
-from udocker.helper.unshare import Unshare
 from udocker.helper.unique import Unique
 from udocker.container.structure import ContainerStructure
 from udocker.container.dockerfile import DockerfileParser, ContainerBuilder
 from udocker.engine.execmode import ExecutionMode
 from udocker.engine.nvidia import NvidiaMode
-from udocker.tools import UdockerTools
+from udocker.tools import UdockerTools, container_hex_id, container_short_id
 from udocker.utils.fileutil import FileUtil
+from udocker.utils.uenv import Uenv
 from udocker.utils.filebind import FileBind
 from udocker.utils.mountpoint import MountPoint
 from udocker.utils.portforward import PortForwarder
+from udocker.utils.portforward import expand_port_spec
+from udocker.utils.portforward import parse_port_spec
 from udocker.utils.containerpath import container_realpath
 from udocker.utils.gotemplate import render as render_template
 from udocker.utils.gotemplate import render_table
 from udocker.utils import ulimits as ulimits_util
+from udocker.utils import capabilities as capabilities_util
+from udocker.utils import cpulimit
 from udocker import supervisor
 from udocker import extras
 from udocker import compose
+from udocker import manifest as manifest_lists
 
 # if Python 3
 if sys.version_info[0] >= 3:
@@ -52,6 +62,120 @@ else:
     GET_INPUT = raw_input
 
 
+PROGRAM_NAME = "udocker"
+
+# docker's own Usage: lines (docker CLI v29.9.3 --help), so argument errors
+# read like the original. A command called with too few arguments is a usage
+# error; an unknown flag is a flag error with exit status 125.
+DOCKER_USAGE = {
+    "run": "run [OPTIONS] IMAGE [COMMAND] [ARG...]",
+    "create": "create [OPTIONS] IMAGE [COMMAND] [ARG...]",
+    "exec": "exec [OPTIONS] CONTAINER COMMAND [ARG...]",
+    "start": "start [OPTIONS] CONTAINER [CONTAINER...]",
+    "stop": "stop [OPTIONS] CONTAINER [CONTAINER...]",
+    "restart": "restart [OPTIONS] CONTAINER [CONTAINER...]",
+    "kill": "kill [OPTIONS] CONTAINER [CONTAINER...]",
+    "rm": "rm [OPTIONS] CONTAINER [CONTAINER...]",
+    "logs": "logs [OPTIONS] CONTAINER",
+    "port": "port CONTAINER [PRIVATE_PORT[/PROTO]]",
+    "attach": "attach [OPTIONS] CONTAINER",
+    "top": "top CONTAINER [ps OPTIONS]",
+    "stats": "stats [OPTIONS] [CONTAINER...]",
+    "diff": "diff CONTAINER",
+    "wait": "wait CONTAINER [CONTAINER...]",
+    "pause": "pause CONTAINER [CONTAINER...]",
+    "unpause": "unpause CONTAINER [CONTAINER...]",
+    "update": "update [OPTIONS] CONTAINER [CONTAINER...]",
+    "inspect": "inspect [OPTIONS] NAME|ID [NAME|ID...]",
+    "commit": "commit [OPTIONS] CONTAINER [REPOSITORY[:TAG]]",
+    "cp": "cp [OPTIONS] CONTAINER:SRC_PATH DEST_PATH|-",
+    "export": "export [OPTIONS] CONTAINER",
+    "rename": "rename CONTAINER NEW_NAME",
+    "ps": "ps [OPTIONS]",
+    "images": "images [OPTIONS] [REPOSITORY[:TAG]]",
+    "pull": "pull [OPTIONS] NAME[:TAG|@DIGEST]",
+    "push": "push [OPTIONS] NAME[:TAG]",
+    "rmi": "rmi [OPTIONS] IMAGE [IMAGE...]",
+    "save": "save [OPTIONS] IMAGE [IMAGE...]",
+    "load": "load [OPTIONS]",
+    "tag": "tag SOURCE_IMAGE[:TAG] TARGET_IMAGE[:TAG]",
+    "history": "history [OPTIONS] IMAGE",
+    "build": "build [OPTIONS] PATH | URL | -",
+    "version": "version [OPTIONS]",
+    "info": "info [OPTIONS]",
+    "events": "events [OPTIONS]",
+    "login": "login [OPTIONS] [SERVER]",
+    "logout": "logout [SERVER]",
+    "search": "search [OPTIONS] TERM",
+    "import": "import [OPTIONS] file|URL|- [REPOSITORY[:TAG]]",
+}
+
+# docker's argument count per top level command: (minimum, maximum), None
+# meaning unbounded. Checked before any setup, so a wrong command line never
+# creates the repository or starts the tools installation.
+DOCKER_ARITY = {
+    "run": (1, None), "create": (1, None), "exec": (2, None),
+    "start": (1, None), "stop": (1, None), "restart": (1, None),
+    "kill": (1, None), "rm": (1, None), "rmi": (1, None),
+    "inspect": (1, None), "save": (1, None), "update": (1, None),
+    "top": (1, None), "stats": (0, None), "wait": (1, None),
+    "pause": (1, None), "unpause": (1, None), "diff": (1, None),
+    "logs": (1, 1), "port": (1, 2), "attach": (1, 1), "export": (1, 1),
+    "commit": (1, 2), "import": (1, 2), "pull": (1, 1), "push": (1, 1),
+    "search": (1, 1), "tag": (2, 2), "rename": (2, 2), "cp": (2, 2),
+    "build": (1, 1), "history": (1, 1), "ps": (0, 0), "version": (0, 0),
+    "info": (0, 0), "events": (0, 0), "load": (0, 0),
+    "images": (0, 1), "login": (0, 1), "logout": (0, 1),
+}
+
+
+def _arguments(count):
+    """'1 argument' / '2 arguments'"""
+    return "%d %s" % (count, "argument" if count == 1 else "arguments")
+
+
+def docker_usage_error(command, minimum=1, maximum=None):
+    """Print docker's error block for a wrong number of arguments"""
+    use = DOCKER_USAGE.get(command, command + " [OPTIONS]")
+    if maximum == 0:
+        verb, count, hint = "accepts", "no arguments", "Run"
+    elif maximum is not None and maximum == minimum:
+        verb, count, hint = "requires", _arguments(minimum), "Run"
+    elif maximum is None:
+        verb, hint = "requires", "See"
+        count = "at least " + _arguments(minimum)
+    elif minimum == 0:
+        verb, count, hint = "requires", "at most " + _arguments(maximum), "Run"
+    else:
+        verb = "requires"
+        count = "at least %d and at most %d arguments" % (minimum, maximum)
+        hint = "Run"
+    Msg().err(
+        "%s: '%s %s' %s %s" % (
+            PROGRAM_NAME, PROGRAM_NAME, command, verb, count) +
+        "\n\nUsage:  %s %s" % (PROGRAM_NAME, use) +
+        "\n\n%s '%s %s --help' for more information" % (
+            hint, PROGRAM_NAME, command))
+
+
+def docker_flag_error(command, flag, global_option=False):
+    """Print docker's error block for an unknown flag (exit status 125)"""
+    if global_option:
+        path = PROGRAM_NAME
+        use = PROGRAM_NAME + " [OPTIONS] COMMAND [ARG...]"
+    else:
+        path = PROGRAM_NAME + " " + command
+        use = PROGRAM_NAME + " " + DOCKER_USAGE.get(
+            command, command + " [OPTIONS]")
+    Msg().err("unknown flag: %s\n\nUsage:  %s\n\n"
+              "Run '%s --help' for more information" % (flag, use, path))
+
+
+def docker_daemon_error(message):
+    """Print the docker envelope for an error its daemon would return"""
+    Msg().err("Error response from daemon: " + message)
+
+
 def _parse_timestamp(timestamp):
     """Epoch seconds of an ISO-8601 UTC timestamp, None if unparsable"""
     if not isinstance(timestamp, str) or len(timestamp) < 19:
@@ -61,6 +185,18 @@ def _parse_timestamp(timestamp):
     except ValueError:
         return None
     return calendar.timegm(parsed)
+
+
+def _familiar_name(imagerepo, tag=None):
+    """docker's familiar image name: no docker.io/ and no library/ prefix"""
+    name = str(imagerepo)
+    if name.startswith("docker.io/"):
+        name = name[len("docker.io/"):]
+    if name.startswith("library/"):
+        name = name[len("library/"):]
+    if tag:
+        return name + ":" + tag
+    return name
 
 
 def _human_duration(seconds):
@@ -83,16 +219,151 @@ def _relative_time(timestamp):
     return _human_duration(time.time() - epoch) + " ago"
 
 
+_BUILD_INFO = []
+
+
+def _debug_enabled():
+    """True when the CLI runs with -D/--debug"""
+    try:
+        return int(Msg.level) >= int(Msg.DBG)
+    except (TypeError, ValueError):
+        return False
+
+
+def _os_pretty_name():
+    """The distribution name docker info prints as Operating System"""
+    for path in ("/etc/os-release", "/usr/lib/os-release"):
+        try:
+            with open(path, "r") as filep:
+                for line in filep:
+                    if line.startswith("PRETTY_NAME="):
+                        return line.split("=", 1)[1].strip().strip("\"'")
+        except (IOError, OSError):
+            continue
+    return "linux"
+
+
+def _build_info():
+    """Git commit and build date of this checkout, unknown when absent"""
+    if _BUILD_INFO:
+        return _BUILD_INFO[0]
+    (commit, built) = ("unknown", "unknown")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        env = dict(os.environ)
+        env.update({"LC_ALL": "C", "LANG": "C"})
+        proc = subprocess.Popen(
+            ["git", "-C", root, "log", "-1", "--format=%h%n%cd",
+             "--date=format:%a %b %e %H:%M:%S %Y"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            universal_newlines=True, env=env)
+        (text, dummy) = proc.communicate(timeout=2)
+        if proc.returncode == 0:
+            lines = (text or "").strip().splitlines()
+            if len(lines) >= 2:
+                (commit, built) = (lines[0], lines[1])
+    except (OSError, subprocess.SubprocessError):
+        pass
+    _BUILD_INFO.append((commit, built,))
+    return (commit, built)
+
+
+def _version_cell(indent, name, value):
+    """One docker version line: key cell of the tabwriter minimum width 20"""
+    return (" " * indent + name + ":").ljust(20) + str(value)
+
+
+def _version_model():
+    """The docker version blocks: client fields and the Engine component"""
+    (commit, built) = _build_info()
+    arch = HostInfo().arch() or "unknown"
+    client = {
+        "Version": __version__,
+        "ApiVersion": API_VERSION,
+        "DefaultAPIVersion": API_VERSION,
+        "GitCommit": commit,
+        "GoVersion": "python %s" % sys.version.split()[0],
+        "Os": "linux",
+        "Arch": arch,
+        "BuildTime": built,
+        "Context": "default",
+    }
+    details = {
+        "ApiVersion": API_VERSION,
+        "MinAPIVersion": MIN_API_VERSION,
+        "GoVersion": client["GoVersion"],
+        "GitCommit": commit,
+        "BuildTime": built,
+        "Os": "linux",
+        "Arch": arch,
+        "Experimental": "false",
+    }
+    server = {
+        "Platform": {"Name": "udocker"},
+        "Version": __version__,
+        "ApiVersion": API_VERSION,
+        "MinAPIVersion": MIN_API_VERSION,
+        "Os": "linux",
+        "Arch": arch,
+        "Components": [{"Name": "Engine", "Version": __version__,
+                        "Details": details}],
+        "GitCommit": commit,
+        "GoVersion": client["GoVersion"],
+        "KernelVersion": HostInfo().oskernel() or "",
+        "Experimental": False,
+        "BuildTime": built,
+    }
+    return (client, server)
+
+
+def _version_lines(client, server):
+    """The docker version text: client block, blank line, server components"""
+    lines = ["Client:"]
+    lines.append(_version_cell(1, "Version", client["Version"]))
+    api_version = client["ApiVersion"]
+    default = client.get("DefaultAPIVersion", "")
+    if default and default != api_version:
+        api_version += " (downgraded from %s)" % default
+    lines.append(_version_cell(1, "API version", api_version))
+    lines.append(_version_cell(1, "Go version", client["GoVersion"]))
+    lines.append(_version_cell(1, "Git commit", client["GitCommit"]))
+    lines.append(_version_cell(1, "Built", client["BuildTime"]))
+    lines.append(_version_cell(1, "OS/Arch", "%s/%s"
+                               % (client["Os"], client["Arch"])))
+    lines.append(_version_cell(1, "Context", client["Context"]))
+    lines.append("")
+    platform = (server.get("Platform") or {}).get("Name", "")
+    lines.append("Server:" + (" " + platform if platform else ""))
+    for component in server.get("Components") or []:
+        lines.append(" %s:" % component["Name"])
+        details = component.get("Details") or {}
+        if component["Name"] != "Engine":
+            lines.append(_version_cell(2, "Version",
+                                       component.get("Version", "")))
+            for key in sorted(details):
+                lines.append(_version_cell(2, key, details[key]))
+            continue
+        lines.append(_version_cell(2, "Version",
+                                   component.get("Version", "")))
+        lines.append(_version_cell(2, "API version", "%s (minimum version %s)"
+                                   % (details.get("ApiVersion", ""),
+                                      details.get("MinAPIVersion", ""))))
+        lines.append(_version_cell(2, "Go version",
+                                   details.get("GoVersion", "")))
+        lines.append(_version_cell(2, "Git commit",
+                                   details.get("GitCommit", "")))
+        lines.append(_version_cell(2, "Built", details.get("BuildTime", "")))
+        lines.append(_version_cell(2, "OS/Arch", "%s/%s"
+                                   % (details.get("Os", ""),
+                                      details.get("Arch", ""))))
+        lines.append(_version_cell(2, "Experimental",
+                                   details.get("Experimental", "false")))
+    return lines
+
+
 def _container_labels(container_dir):
     """Labels recorded for a container, empty dict when missing"""
-    if not isinstance(container_dir, (str, bytes)):
-        return {}
-    try:
-        with open(container_dir + "/labels.json", "r") as filep:
-            labels = json.load(filep)
-    except (IOError, OSError, ValueError, TypeError):
-        return {}
-    return labels if isinstance(labels, dict) else {}
+    return extras.container_labels(container_dir)
 
 
 def _parse_time_arg(value):
@@ -209,16 +480,15 @@ def _docker_ports(ports):
     """Docker style PORTS column from the recorded port mappings"""
     result = []
     for mapping in ports or []:
-        text = str(mapping)
-        parts = text.split(":")
-        if len(parts) == 2 and parts[0] and parts[1]:
-            port = parts[1]
-            proto = "tcp"
-            if "/" in port:
-                (port, proto) = port.split("/", 1)
-            result.append("0.0.0.0:%s->%s/%s" % (parts[0], port, proto))
-        else:
-            result.append(text)
+        parsed = parse_port_spec(mapping)
+        if not parsed:
+            result.append(str(mapping))
+            continue
+        (address, host, container, proto) = parsed
+        shown = address or "0.0.0.0"
+        if ":" in shown:
+            shown = "[%s]" % shown
+        result.append("%s:%s->%s/%s" % (shown, host, container, proto))
     return ", ".join(result)
 
 
@@ -251,7 +521,7 @@ def _filter_match(container, filters):
             if not any(entry in names for entry in values):
                 return False
         elif key == "id":
-            if not any(container["container_id"].startswith(entry)
+            if not any(container["hex_id"].startswith(entry)
                        for entry in values):
                 return False
         elif key in ("ancestor", "image"):
@@ -290,6 +560,14 @@ class UdockerCLI(object):
     STATUS_ERROR = 1
     STATUS_USAGE = 125
 
+    RUN_OPTIONS_NAME = "runopts.json"
+    GPUS_NAME = "gpus.json"
+    RUN_OPTION_KEYS = ("env", "envfile", "hostname", "domain", "addhost",
+                       "dns", "dnssearch", "hostauth", "containerauth",
+                       "nometa", "nosysdirs", "bindhome", "hostenv",
+                       "netcoop", "netmode", "platform", "kernel", "ulimit",
+                       "devices", "readonly", "nonewprivs")
+
     def __init__(self, localrepo):
         self.localrepo = localrepo
         self.container_started = False
@@ -298,9 +576,13 @@ class UdockerCLI(object):
         if Config.conf['keystore'].startswith("/"):
             self.keystore = KeyStore(Config.conf['keystore'])
         else:
-            self.keystore = KeyStore(self.localrepo.homedir + "/" + Config.conf['keystore'])
+            self.keystore = KeyStore(self.localrepo.topdir + "/" +
+                                     Config.conf['keystore'])
 
-        Msg().out("Debug: Localrepo homedir is", self.localrepo.homedir, l=Msg.DBG)
+        Msg().out("Debug: LocalRepository topdir is",
+                  self.localrepo.topdir, l=Msg.DBG)
+
+    _familiar_name = staticmethod(_familiar_name)
 
     @staticmethod
     def _argv_option(name):
@@ -504,7 +786,7 @@ class UdockerCLI(object):
         supervisor.write_state(container_dir, status, exitcode, ports=ports)
 
     @staticmethod
-    def _ps_record(container):
+    def _ps_record(container, short=False):
         """Docker ps --format json record of one container"""
         status = container.get("status", "")
         if status == "Running":
@@ -520,10 +802,12 @@ class UdockerCLI(object):
         if created_epoch:
             created_at = time.strftime(
                 "%Y-%m-%d %H:%M:%S %z", time.localtime(created_epoch))
+        container_id = (container.get("hex_id") or
+                        container_hex_id(container.get("container_id", "")))
         return {
             "Command": container.get("command", ""),
             "CreatedAt": created_at,
-            "ID": container.get("container_id", ""),
+            "ID": container_id[:12] if short else container_id,
             "Image": container.get("image", ""),
             "Labels": ",".join("%s=%s" % item for item in
                                sorted((container.get("labels") or {}).items())),
@@ -563,10 +847,10 @@ class UdockerCLI(object):
 
     @staticmethod
     def _free_tcp_port():
-        """Pick a free localhost TCP port for -P"""
+        """Pick a free TCP port for -P and host port allocation"""
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            sock.bind(("127.0.0.1", 0))
+            sock.bind(("0.0.0.0", 0))
             return sock.getsockname()[1]
         except (OSError, ValueError):
             return 0
@@ -838,19 +1122,441 @@ class UdockerCLI(object):
                       fields.get("destination") or "")
             if not target:
                 return "invalid --mount (no target): %s" % spec
+            readonly = (fields.get("readonly", "").lower() in
+                        ("1", "true", "yes") or
+                        fields.get("ro", "").lower() in ("1", "true", "yes"))
             if kind == "tmpfs":
-                return ("tmpfs mounts need a mount namespace,"
-                        " use -v /host/dir:%s instead" % target)
+                options = []
+                if fields.get("tmpfs-mode"):
+                    options.append("mode=" + fields["tmpfs-mode"])
+                if fields.get("tmpfs-size"):
+                    options.append("size=" + fields["tmpfs-size"])
+                if readonly:
+                    Msg().out("Warning: read-only tmpfs is not enforced",
+                              l=Msg.WAR)
+                opt.setdefault("tmpfs", []).append(
+                    target + (":" + ",".join(options) if options else ""))
+                continue
             if kind == "bind" and not source.startswith("/"):
                 return "invalid --mount bind source: %s" % spec
             if kind not in ("bind", "volume"):
                 return "unsupported --mount type: %s" % kind
-            readonly = (fields.get("readonly", "").lower() in
-                        ("1", "true", "yes") or
-                        fields.get("ro", "").lower() in ("1", "true", "yes"))
             opt.setdefault("vol", []).append(
                 "%s:%s%s" % (source, target, ":ro" if readonly else ""))
         return ""
+
+    @staticmethod
+    def _setup_tmpfs(opt, container_dir):
+        """Create ephemeral directories for --tmpfs and add them as binds"""
+        specs = opt.get("tmpfs") or []
+        if not specs:
+            return True
+        if not container_dir:
+            Msg().err("Error: --tmpfs needs a container in the repository")
+            return False
+        base = os.path.join(container_dir, "tmpfs")
+        FileUtil(base).remove(force=True, recursive=True)
+        if not FileUtil(base).mkdir():
+            Msg().err("Error: cannot create the tmpfs directory:", base)
+            return False
+        for (index, spec) in enumerate(specs):
+            (target, dummy, options) = str(spec).partition(":")
+            if not target.startswith("/") or target == "/":
+                Msg().err("Error: invalid tmpfs target:", target)
+                return False
+            mode = 0o1777
+            for item in options.split(","):
+                (key, separator, value) = item.partition("=")
+                if not key:
+                    continue
+                if key == "mode" and separator:
+                    try:
+                        mode = int(value, 8)
+                    except ValueError:
+                        Msg().err("Error: invalid tmpfs mode:", value)
+                        return False
+                elif key == "size" and separator:
+                    Msg().out("Warning: tmpfs size is not enforced rootless:",
+                              target, l=Msg.WAR)
+                else:
+                    Msg().out("Warning: --tmpfs option ignored:", key,
+                              l=Msg.WAR)
+            path = os.path.join(base, str(index))
+            if not FileUtil(path).mkdir():
+                Msg().err("Error: cannot create the tmpfs directory:", path)
+                return False
+            try:
+                os.chmod(path, mode)
+            except OSError as error:
+                Msg().err("Error: cannot chmod the tmpfs directory:",
+                          str(error))
+                return False
+            opt.setdefault("vol", []).append("%s:%s" % (path, target))
+        return True
+
+    @staticmethod
+    def _apply_resource_limits(opt):
+        """Translate docker resource flags into the rootless mechanisms"""
+        ulimits = opt.setdefault("ulimit", [])
+        if opt.get("memory"):
+            try:
+                size = ulimits_util.parse_size(opt["memory"])
+            except ValueError as error:
+                return "invalid --memory: %s" % error
+            ulimits.append("as=%d" % size)
+        pids = opt.get("pidslimit")
+        if pids not in (None, "", False):
+            try:
+                count = int(pids)
+            except (TypeError, ValueError):
+                return "invalid --pids-limit: %s" % pids
+            if count <= 0 and count != -1:
+                return "invalid --pids-limit: %s" % pids
+            opt["pids"] = count
+        cpus = opt.get("cpus")
+        if cpus not in (None, "", False):
+            try:
+                value = float(cpus)
+            except (TypeError, ValueError):
+                return "invalid --cpus: %s" % cpus
+            if value <= 0:
+                return "invalid --cpus: %s" % cpus
+            opt["cpus"] = value
+        quota = opt.get("cpuquota")
+        if quota not in (None, "", False):
+            try:
+                quota_us = int(quota)
+                period = opt.get("cpuperiod")
+                period_us = int(period) if period not in (None, "", False) \
+                    else 100000
+            except (TypeError, ValueError):
+                return "invalid --cpu-quota: %s" % quota
+            if period_us <= 0:
+                return "invalid --cpu-period: %s" % period
+            if quota_us > 0:
+                if opt.get("cpus"):
+                    return "conflicting --cpus and --cpu-quota"
+                opt["cpus"] = float(quota_us) / period_us
+        shares = opt.get("cpushares")
+        if shares not in (None, "", False):
+            try:
+                value = int(shares)
+            except (TypeError, ValueError):
+                return "invalid --cpu-shares: %s" % shares
+            if value < 0 or value > 262144:
+                return "invalid --cpu-shares: %s" % shares
+            ratio = min(value or 1024, 1024) / 1024.0
+            opt["nice"] = int(round(19 * (1.0 - ratio)))
+            if value > 1024:
+                Msg().out("Warning: --cpu-shares above 1024 needs root,"
+                          " using the default priority", l=Msg.WAR)
+        return ulimits_util.hard_limit_error(ulimits)
+
+    @staticmethod
+    def _apply_update_limits(opt, container_dir):
+        """Limits saved by `udocker update` override the saved argv"""
+        if not container_dir:
+            return
+        update = supervisor.read_update(container_dir)
+        for (key, option) in (("memory", "memory"), ("pids", "pidslimit"),
+                              ("cpus", "cpus"),
+                              ("cpu_shares", "cpushares"),
+                              ("cpuset", "cpuset"),
+                              ("restart", "restart")):
+            if update.get(key) is not None:
+                opt[option] = update[key]
+
+    @staticmethod
+    def _reset_update_limits(opt, container_dir):
+        """An explicit run flag replaces the value saved by `update`"""
+        keys = []
+        for (key, option) in (("memory", "memory"), ("pids", "pidslimit"),
+                              ("cpus", "cpus"),
+                              ("cpu_shares", "cpushares"),
+                              ("cpuset", "cpuset"),
+                              ("restart", "restart")):
+            if not opt.get(option):
+                continue
+            keys.append(key)
+        if keys:
+            supervisor.clear_update(container_dir, keys)
+
+    @staticmethod
+    def _apply_security_options(opt, mode=None):
+        """Normalize --cap-drop and --security-opt; return an error or ''
+
+        mode is the resolved execution mode; when it is None (unknown) the
+        checks that depend on it stay silent. --cap-drop is applied by the
+        runc engine only, and --device needs an Rn mode to create the device
+        nodes, so both are reported instead of silently ignored.
+        """
+        try:
+            opt["capdrop"] = capabilities_util.parse(opt.get("capdrop"))
+        except ValueError as error:
+            return "unknown capability: %s" % error
+        if mode is not None and not str(mode).startswith("R"):
+            if opt.get("devices"):
+                return ("--device: device passthrough needs an R1-R3 execution"
+                        " mode; P/F/S cannot create device nodes rootless")
+            if opt.get("capdrop"):
+                Msg().err("Warning: --cap-drop has no effect in this"
+                          " execution mode; the container already runs with"
+                          " the unprivileged user's capabilities", l=Msg.WAR)
+        nonewprivs = False
+        for item in opt.get("securityopt") or []:
+            value = str(item).strip()
+            (name, separator, flag) = value.partition(":")
+            if name != "no-new-privileges":
+                Msg().out("Warning: security-opt ignored:", value, l=Msg.WAR)
+                continue
+            if separator and flag.strip().lower() in ("false", "0", "no"):
+                continue
+            nonewprivs = True
+        opt["nonewprivs"] = nonewprivs
+        return ""
+
+    @staticmethod
+    def _apply_namespaces(opt, mode=None):
+        """Validate --ipc/--pid/--uts and report modes without isolation
+
+        mode is the resolved execution mode of a run; when it is None (the
+        create path) only the values are checked and the warnings are left
+        to the start.
+        """
+        ipc = str(opt.get("ipc") or "").strip()
+        pid = str(opt.get("pid") or "").strip()
+        uts = str(opt.get("uts") or "").strip()
+        if ipc and ipc not in ("host", "private", "none", "shareable"):
+            return "invalid --ipc: %s" % ipc
+        if pid and pid not in ("host", "private"):
+            return "invalid --pid: %s" % pid
+        if uts and uts not in ("host", "private"):
+            return "invalid --uts: %s" % uts
+        if uts == "host" and opt.get("hostname"):
+            Msg().out("Warning: --hostname is ignored with --uts=host;"
+                      " the container shares the host UTS", l=Msg.WAR)
+            opt["hostname"] = ""
+        if mode is None:
+            return ""
+        if not str(mode).startswith("R"):
+            if ipc in ("private", "none", "shareable"):
+                Msg().out("Warning: --ipc is not isolated in this execution"
+                          " mode; the host IPC namespace is shared",
+                          l=Msg.WAR)
+            if pid == "private":
+                Msg().out("Warning: --pid is not isolated in this execution"
+                          " mode; the host process ids are visible",
+                          l=Msg.WAR)
+            if uts == "private":
+                Msg().out("Warning: --uts is not isolated in this execution"
+                          " mode; the host hostname and machine ids are"
+                          " visible", l=Msg.WAR)
+        elif ipc == "shareable":
+            Msg().out("Warning: --ipc=shareable is treated as private;"
+                      " containers cannot share it", l=Msg.WAR)
+        return ""
+
+    @staticmethod
+    def _apply_network(opt, mode=None):
+        """Validate --network against the rootless execution modes
+
+        none needs a private network namespace (R modes); host is the
+        rootless default; bridge/default cannot be emulated and are
+        reported. Port publishing conflicts with an isolated network.
+        """
+        netmode = str(opt.get("netmode") or "").strip()
+        if not netmode or netmode == "host":
+            return ""
+        if netmode in ("default", "bridge"):
+            Msg().out("Warning: bridge networks need root; the host network"
+                      " stack is used", l=Msg.WAR)
+            return ""
+        if netmode != "none":
+            return "invalid --network: %s" % netmode
+        if mode is not None and not str(mode).startswith("R"):
+            return ("--network none needs an R1-R3 execution mode; the host"
+                    " stack cannot be isolated")
+        if opt.get("portsmap") or opt.get("netcoop"):
+            return "conflicting options: port publishing and --network none"
+        return ""
+
+    @classmethod
+    def _normalize_publish(cls, spec, mode=""):
+        """Validate one --publish specification, expand port ranges
+
+        Returns (mappings, error) with one canonical
+        "[[addr:]host:]container" string per published port, or an empty
+        list and the error. Docker accepts [[addr:]host:]container, port
+        ranges and IPv6 literals; the rootless modes cannot bind
+        privileged ports and PRoot only remaps ports, so those
+        combinations are refused instead of failing halfway. A missing
+        host port is replaced by a free one, and IPv6 addresses keep
+        their brackets.
+        """
+        try:
+            expanded = expand_port_spec(spec)
+        except ValueError as error:
+            return ([], str(error))
+        if not expanded:
+            return ([], "invalid port mapping: %s" % spec)
+        mappings = []
+        used_hosts = set()
+        for (address, host, container, proto) in expanded:
+            if proto != "tcp":
+                return ([], "cannot publish %s: only tcp ports can be"
+                        " forwarded rootless" % spec)
+            if host and int(host) < 1024:
+                return ([], "cannot publish %s: binding a host port below"
+                        " 1024 needs root" % spec)
+            if int(container) < 1024 and not str(mode).startswith("P"):
+                return ([], "cannot publish %s: a container port below 1024"
+                        " needs a P1/P2 execution mode, F/R/S share the host"
+                        " network stack" % spec)
+            if address and str(mode).startswith("P"):
+                return ([], "cannot publish %s on a host address: PRoot"
+                        " remaps ports only, use an F or R execution mode"
+                        % spec)
+            if not host:
+                host = str(cls._free_tcp_port())
+                while host != "0" and host in used_hosts:
+                    host = str(cls._free_tcp_port())
+                if host == "0":
+                    return ([], "cannot find a free host port for: %s" % spec)
+            used_hosts.add(host)
+            if address:
+                shown = "[%s]" % address if ":" in address else address
+                mappings.append("%s:%s:%s" % (shown, host, container))
+            else:
+                mappings.append("%s:%s" % (host, container))
+        return (mappings, "")
+
+    @classmethod
+    def _apply_publish(cls, opt, mode=""):
+        """Expand the --publish mappings for the rootless modes"""
+        if not isinstance(opt, dict):
+            return ""
+        mappings = []
+        for spec in opt.get("portsmap") or []:
+            (expanded, error) = cls._normalize_publish(spec, mode)
+            if error:
+                return error
+            for mapping in expanded:
+                if mapping not in mappings:
+                    mappings.append(mapping)
+        opt["portsmap"] = mappings
+        return ""
+
+    @staticmethod
+    def _apply_shm_size(opt, mode=None):
+        """Map --shm-size onto a private /dev/shm
+
+        docker gives every container a private /dev/shm tmpfs; the R
+        modes set its size in the OCI spec, the other modes bind an
+        ephemeral directory (a tmpfs mount needs privileges, so the size
+        cannot be enforced there). With --ipc=host/none docker has no
+        private /dev/shm and the size is reported as ignored.
+        """
+        size = opt.get("shmsize")
+        if size in (None, "", 0, "0"):
+            opt["shmsize"] = 0
+            return ""
+        try:
+            shm_bytes = ulimits_util.parse_size(size)
+        except ValueError as error:
+            return "invalid --shm-size: %s" % error
+        opt["shmsize"] = shm_bytes
+        ipc = str(opt.get("ipc") or "").strip()
+        if ipc in ("host", "none"):
+            Msg().out("Warning: --shm-size is ignored with --ipc=%s" % ipc,
+                      l=Msg.WAR)
+            opt["shmsize"] = 0
+            return ""
+        if mode is None or str(mode).startswith("R"):
+            return ""
+        opt.setdefault("tmpfs", []).append("/dev/shm:size=%d" % shm_bytes)
+        return ""
+
+    def _apply_runtime(self, runtime, container_id):
+        """Map a docker --runtime onto the udocker execution mechanism"""
+        if not isinstance(container_id, (str, bytes)) or not container_id:
+            return "--runtime is not supported with --location"
+        name = str(runtime).split("@", 1)[0].split(":", 1)[0].strip().lower()
+        if name == "nvidia":
+            if not NvidiaMode(self.localrepo, container_id).set_mode():
+                return "the nvidia runtime is not available on this host"
+            return ""
+        if name in ("crun", "io.containerd.crun.v1"):
+            return ("runtime crun is not supported rootless: it needs the"
+                    " setuid newuidmap helper")
+        if name not in ("", "runc", "io.containerd.runc.v1",
+                        "io.containerd.runc.v2"):
+            return ("runtime %s is not available rootless;"
+                    " supported: runc, nvidia" % runtime)
+        exec_mode = ExecutionMode(self.localrepo, container_id)
+        if str(exec_mode.get_mode()).startswith("R"):
+            return ""
+        if not exec_mode.set_mode("R1"):
+            return "cannot switch the container to the R1 execution mode"
+        Msg().out("Info: --runtime=runc uses the R1 execution mode", l=Msg.INF)
+        return ""
+
+    @staticmethod
+    def _gpus_error(gpus):
+        """Validate a docker --gpus selector against the rootless limits"""
+        if not gpus:
+            return ""
+        text = "".join(str(gpus).replace('"', "").replace("'", "").split())
+        if text == "all" or text.startswith("all,capabilities="):
+            return ""
+        return ("--gpus %s: rootless udocker exposes all host GPUs;"
+                " use --gpus all" % (gpus,))
+
+    def _apply_gpus(self, gpus, container_id):
+        """Map --gpus onto the nvidia mode like --runtime=nvidia does"""
+        selector_error = self._gpus_error(gpus)
+        if selector_error:
+            return selector_error
+        if not isinstance(container_id, (str, bytes)) or not container_id:
+            return "--gpus is not supported with --location"
+        nvidia_mode = NvidiaMode(self.localrepo, container_id)
+        if nvidia_mode.get_mode() is True:
+            return ""
+        if not nvidia_mode.set_mode():
+            return "the nvidia runtime is not available on this host"
+        return ""
+
+    @staticmethod
+    def _in_user_namespace():
+        """True when this process already created its own user namespace."""
+        return os.environ.get("UDOCKER_USERNS") == "1"
+
+    @staticmethod
+    def _enter_user_namespace():
+        """Enter a user namespace so RLIMIT_NPROC is scoped per container"""
+        if UdockerCLI._in_user_namespace():
+            return True
+        uid = HostInfo.uid
+        gid = HostInfo.gid
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            if libc.unshare(0x10000000) != 0:
+                return False
+        except OSError:
+            return False
+        try:
+            with open("/proc/self/setgroups", "w") as filep:
+                filep.write("deny")
+        except OSError:
+            pass
+        try:
+            with open("/proc/self/uid_map", "w") as filep:
+                filep.write("%d %d 1" % (uid, uid))
+            with open("/proc/self/gid_map", "w") as filep:
+                filep.write("%d %d 1" % (gid, gid))
+        except OSError:
+            return False
+        os.environ["UDOCKER_USERNS"] = "1"
+        return True
 
     @staticmethod
     def _write_cidfile(path, container_id):
@@ -913,6 +1619,89 @@ class UdockerCLI(object):
             pass
 
     @staticmethod
+    def _save_run_options(container_dir, opt):
+        """Remember the run options that exec and healthchecks reuse"""
+        if not isinstance(container_dir, str) or not isinstance(opt, dict):
+            return
+        data = {}
+        for key in UdockerCLI.RUN_OPTION_KEYS:
+            value = opt.get(key)
+            if isinstance(value, Uenv):
+                value = ["%s=%s" % (name, item) for (name, item) in value]
+            elif isinstance(value, (list, tuple)):
+                value = list(value)
+            if isinstance(value, (str, bool, int, float, list)):
+                data[key] = value
+        try:
+            with open(container_dir + "/" + UdockerCLI.RUN_OPTIONS_NAME,
+                      "w") as filep:
+                json.dump(data, filep)
+        except (IOError, OSError, ValueError, TypeError):
+            pass
+
+    @staticmethod
+    def _save_gpus(container_dir, gpus):
+        """Remember the --gpus request so that inspect can report it"""
+        if not isinstance(container_dir, str) or not gpus:
+            return
+        try:
+            with open(container_dir + "/" + UdockerCLI.GPUS_NAME,
+                      "w") as filep:
+                json.dump({"gpus": str(gpus)}, filep)
+        except (IOError, OSError, ValueError, TypeError):
+            pass
+
+    @classmethod
+    def _recorded_gpus(cls, container_dir):
+        """docker DeviceRequests of the recorded --gpus request, None if none"""
+        if not isinstance(container_dir, str):
+            return None
+        try:
+            with open(container_dir + "/" + cls.GPUS_NAME, "r") as filep:
+                data = json.load(filep)
+        except (IOError, OSError, ValueError, TypeError):
+            return None
+        if not isinstance(data, dict) or not data.get("gpus"):
+            return None
+        return [{"Driver": "", "Count": -1, "DeviceIDs": None,
+                 "Capabilities": [["gpu"]], "Options": {}}]
+
+    @classmethod
+    def _recorded_run_options(cls, container_dir):
+        """Run options recorded by the last run, empty dict when missing"""
+        options = {}
+        try:
+            with open(container_dir + "/" + cls.RUN_OPTIONS_NAME,
+                      "r") as filep:
+                data = json.load(filep)
+        except (IOError, OSError, ValueError, TypeError):
+            return options
+        if not isinstance(data, dict):
+            return options
+        for key in cls.RUN_OPTION_KEYS:
+            if key in data:
+                options[key] = data[key]
+        if isinstance(options.get("env"), list):
+            options["env"] = Uenv(options["env"])
+        return options
+
+    @staticmethod
+    def _saved_volumes(container_dir):
+        """Volume bindings recorded by the last run, empty list when none"""
+        try:
+            with open(container_dir + "/volumes.json", "r") as filep:
+                specs = json.load(filep)
+        except (IOError, OSError, ValueError, TypeError):
+            return []
+        return specs if isinstance(specs, list) else []
+
+    @classmethod
+    def _apply_recorded_options(cls, exec_engine, container_dir):
+        """Give an engine the run options of the container's last run"""
+        exec_engine.opt.update(cls._recorded_run_options(container_dir))
+        exec_engine.opt["vol"] = cls._saved_volumes(container_dir)
+
+    @staticmethod
     def _start_port_forwarder(exec_engine, exec_mode):
         """Publish container ports where PRoot does not do it.
         F, R and S modes share the host network namespace, so a userspace
@@ -930,12 +1719,12 @@ class UdockerCLI(object):
             return None
         forwarder = PortForwarder()
         for mapping in portsmap:
-            try:
-                (host_port, container_port) = str(mapping).split(":", 1)
-            except ValueError:
+            parsed = parse_port_spec(mapping)
+            if not parsed or not parsed[1]:
                 Msg().err("Error: invalid port mapping:", mapping)
                 return False
-            if not forwarder.add(host_port, container_port):
+            (address, host_port, container_port, dummy) = parsed
+            if not forwarder.add(host_port, container_port, address):
                 forwarder.stop()
                 return False
         forwarder.start()
@@ -1196,8 +1985,8 @@ class UdockerCLI(object):
         if cmdp.missing_options():  # syntax error
             return self.STATUS_ERROR
         if imagefile != '-':
-            if os.path.exists(imagefile):
-                Msg().err("Error: output file already exists:", imagefile)
+            if os.path.isdir(imagefile):
+                Msg().err("Error: output path is a directory:", imagefile)
                 return self.STATUS_ERROR
         imagetag_list = []
         for imagespec in imagespec_list:
@@ -1416,6 +2205,7 @@ class UdockerCLI(object):
         --index=https://index.docker.io/v1              :docker index
         --registry=https://registry-1.docker.io         :docker registry
         --platform=os/arch                              :docker platform
+        -q, --quiet                                     :suppress verbose output
 
         Examples:
           pull fedora:latest
@@ -1426,10 +2216,16 @@ class UdockerCLI(object):
         http_proxy = cmdp.get("--httpproxy=")
         platform = cmdp.get("--platform=")
         all_tags = bool(cmdp.get("-a") or cmdp.get("--all-tags"))
-        (imagerepo, tag) = self._check_imagespec(cmdp.get("P1"))
+        quiet = bool(cmdp.get("-q") or cmdp.get("--quiet"))
+        imagespec = cmdp.get("P1")
+        (imagerepo, tag) = self._check_imagespec(imagespec)
         if (not imagerepo) or cmdp.missing_options():    # syntax error
             return self.STATUS_ERROR
 
+        name = (imagespec or "").rsplit("/", 1)[-1]
+        if not (quiet or all_tags) and ":" not in name and "@" not in name:
+            Msg().out("Using default tag:", tag)
+        self.dockerioapi.pull_quiet = quiet
         self._set_repository(registry_url, index_url, imagerepo, http_proxy)
         v2_auth_token = self.keystore.get(self.dockerioapi.registry_url)
         self.dockerioapi.set_v2_login_token(v2_auth_token)
@@ -1531,13 +2327,30 @@ class UdockerCLI(object):
         replayed by: start <container-id-or-name>
         """
         holder = _RunOptions()
+        self.usage_error = False
         self._get_run_options(cmdp, holder)
         cmdp.get("--pull=", "CMD_OPT", True)     # repeated: last one wins
         cmdp.get("--rm")
         cmdp.get("--health-start-interval=")
+        security_error = self._apply_security_options(holder.opt)
+        if security_error:
+            Msg().err("Error:", security_error)
+            return self.STATUS_ERROR
+        namespace_error = self._apply_namespaces(holder.opt)
+        if namespace_error:
+            Msg().err("Error:", namespace_error)
+            return self.STATUS_ERROR
+        shm_error = self._apply_shm_size(holder.opt)
+        if shm_error:
+            Msg().err("Error:", shm_error)
+            return self.STATUS_ERROR
         mount_error = self._expand_mounts(holder.opt)
         if mount_error:
             Msg().err("Error:", mount_error)
+            return self.STATUS_ERROR
+        gpus_error = self._gpus_error(holder.opt.get("gpus"))
+        if gpus_error:
+            Msg().err("Error:", gpus_error)
             return self.STATUS_ERROR
         name = cmdp.get("--name=")
         labels = cmdp.get("--label=", "CMD_OPT", True)
@@ -1545,22 +2358,57 @@ class UdockerCLI(object):
         imagespec = cmdp.get("P1")
         if cmdp.missing_options():               # syntax error
             return self.STATUS_ERROR
+        if not imagespec:
+            self.usage_error = True
+            docker_usage_error("create")
+            return self.STATUS_ERROR
         if not force:
             if name and self.localrepo.get_container_id(name):
                 Msg().err("Error: container name already exists")
                 return self.STATUS_ERROR
         container_id = self._create(imagespec)
         if container_id:
+            runtime = holder.opt.get("runtime")
+            if runtime:
+                runtime_error = self._apply_runtime(runtime, container_id)
+                if runtime_error:
+                    Msg().err("Error:", runtime_error)
+                    self.localrepo.del_container(container_id, force=True)
+                    return self.STATUS_ERROR
+            gpus = holder.opt.get("gpus")
+            if gpus:
+                gpus_error = self._apply_gpus(gpus, container_id)
+                if gpus_error:
+                    Msg().err("Error:", gpus_error)
+                    self.localrepo.del_container(container_id, force=True)
+                    return self.STATUS_ERROR
+            mode = ExecutionMode(self.localrepo, container_id).get_mode()
+            if holder.opt.get("capdrop") or holder.opt.get("devices"):
+                security_error = self._apply_security_options(holder.opt, mode)
+                if security_error:
+                    Msg().err("Error:", security_error)
+                    self.localrepo.del_container(container_id, force=True)
+                    return self.STATUS_ERROR
+            publish_error = self._apply_publish(holder.opt, mode)
+            if publish_error:
+                Msg().err("Error:", publish_error)
+                self.localrepo.del_container(container_id, force=True)
+                return self.STATUS_ERROR
             container_dir = self.localrepo.cd_container(container_id)
             self._save_labels(container_dir,
                               self._labels_with_files(holder.opt) or labels)
-            self._write_cidfile(holder.opt.get("cidfile"), container_id)
+            self._write_cidfile(holder.opt.get("cidfile"),
+                                container_hex_id(container_id))
             self._save_run_volumes(container_dir, holder.opt.get("vol") or [])
             self._save_run_command(container_dir, holder.opt)
+            self._save_run_options(container_dir, holder.opt)
+            self._save_gpus(container_dir, holder.opt.get("gpus"))
             self._record_create(container_dir, imagespec, container_id)
+            self._write_state(container_dir, "created",
+                              ports=holder.opt.get("portsmap") or [])
             if not name:
                 name = self._generated_container_name()
-            Msg().out(container_id)
+            Msg().out(container_hex_id(container_id))
             if name and not self.localrepo.set_container_name(container_id,
                                                               name):
                 if not force:
@@ -1626,7 +2474,8 @@ class UdockerCLI(object):
     def _get_run_options(self, cmdp, exec_engine=None):
         """Read command line options into variables"""
         cmdp.declare_options("-v= -e= -w= -u= -p= -i -t -a -P "
-                             "--dns= --dns-search= --volumes-from=")
+                             "--dns= --dns-search= --volumes-from="
+                             " --shm-size=")
         cmd_options = {
             "netcoop": {
                 "fl": ("-P", "--publish-all", "--netcoop",), "act": "R",
@@ -1740,6 +2589,26 @@ class UdockerCLI(object):
                 "fl": ("--ulimit=",), "act": 'E',
                 "p2": "CMD_OPT", "p3": True
             },
+            "shmsize": {
+                "fl": ("--shm-size=",), "act": 'R',
+                "p2": "CMD_OPT", "p3": False
+            },
+            "memory": {
+                "fl": ("-m=", "--memory="), "act": 'R',
+                "p2": "CMD_OPT", "p3": False
+            },
+            "pidslimit": {
+                "fl": ("--pids-limit=",), "act": 'R',
+                "p2": "CMD_OPT", "p3": False
+            },
+            "cpus": {
+                "fl": ("--cpus=",), "act": 'R',
+                "p2": "CMD_OPT", "p3": False
+            },
+            "cpushares": {
+                "fl": ("-c=", "--cpu-shares="), "act": 'R',
+                "p2": "CMD_OPT", "p3": False
+            },
             "stopsignal": {
                 "fl": ("--stop-signal=",), "act": 'R',
                 "p2": "CMD_OPT", "p3": False
@@ -1754,6 +2623,10 @@ class UdockerCLI(object):
             },
             "restartmonitor": {
                 "fl": ("--restart-monitor",), "act": 'R',
+                "p2": "CMD_OPT", "p3": False
+            },
+            "applyupdate": {
+                "fl": ("--apply-update",), "act": 'R',
                 "p2": "CMD_OPT", "p3": False
             },
             "healthcmd": {
@@ -1803,6 +2676,54 @@ class UdockerCLI(object):
             "mount": {
                 "fl": ("--mount=",), "act": "E",
                 "p2": "CMD_OPT", "p3": True
+            },
+            "tmpfs": {
+                "fl": ("--tmpfs=",), "act": "E",
+                "p2": "CMD_OPT", "p3": True
+            },
+            "readonly": {
+                "fl": ("--read-only",), "act": "R",
+                "p2": "CMD_OPT", "p3": False
+            },
+            "capdrop": {
+                "fl": ("--cap-drop=",), "act": "E",
+                "p2": "CMD_OPT", "p3": True
+            },
+            "securityopt": {
+                "fl": ("--security-opt=",), "act": "E",
+                "p2": "CMD_OPT", "p3": True
+            },
+            "ipc": {
+                "fl": ("--ipc=",), "act": "R",
+                "p2": "CMD_OPT", "p3": False
+            },
+            "pid": {
+                "fl": ("--pid=",), "act": "R",
+                "p2": "CMD_OPT", "p3": False
+            },
+            "uts": {
+                "fl": ("--uts=",), "act": "R",
+                "p2": "CMD_OPT", "p3": False
+            },
+            "netmode": {
+                "fl": ("--network=",), "act": "R",
+                "p2": "CMD_OPT", "p3": False
+            },
+            "runtime": {
+                "fl": ("--runtime=",), "act": "R",
+                "p2": "CMD_OPT", "p3": False
+            },
+            "gpus": {
+                "fl": ("--gpus=",), "act": "R",
+                "p2": "CMD_OPT", "p3": False
+            },
+            "cpuperiod": {
+                "fl": ("--cpu-period=",), "act": "R",
+                "p2": "CMD_OPT", "p3": False
+            },
+            "cpuquota": {
+                "fl": ("--cpu-quota=",), "act": "R",
+                "p2": "CMD_OPT", "p3": False
             },
             "nohealthcheck": {
                 "fl": ("--no-healthcheck",), "act": "R",
@@ -1857,13 +2778,26 @@ class UdockerCLI(object):
         run [options] <container-id-or-name>
         run [options] <repo/image:tag>
         --rm                       :delete container upon exit
-        --workdir=/home/userXX     :working directory set to /home/userXX
-        --user=userXX              :run as userXX
-        --user=root                :run as root
-        --volume=/data:/mnt        :mount host directory /data in /mnt
-        --volume=<name>:/mnt       :mount named volume <name> in /mnt
+        -w, --workdir=/home/userXX :working directory set to /home/userXX
+        -u, --user=userXX          :run as userXX
+        -u, --user=root            :run as root
+        -v, --volume=/data:/mnt    :mount host directory /data in /mnt
+        -v, --volume=<name>:/mnt   :mount named volume <name> in /mnt
+        -v, --volume=/mnt          :anonymous volume in /mnt (generated name)
+        --tmpfs=/run[:opts]        :ephemeral writable directory in /run
+        --shm-size=<size>          :size of /dev/shm (2G default in R modes)
+        --read-only                :read-only root filesystem (P/F/R modes)
+        --cap-drop=<cap>           :drop a Linux capability (repeatable, Rn)
+        --security-opt=no-new-privileges :set the no-new-privileges flag
+        --ipc=<mode>               :IPC namespace host|private|none|shareable
+        --pid=<mode>               :PID namespace host|private (R modes)
+        --uts=<mode>               :UTS namespace host|private (R modes)
+        --runtime=<name>           :container runtime: runc, crun or nvidia
+        --gpus=                     :API exposed devices (e.g. 'all')
+        --cpu-period=<us>          :CPU CFS period used with --cpu-quota
+        --cpu-quota=<us>           :CPU bandwidth quota between periods
         --novol=/proc              :remove /proc from list of volumes to mount
-        --env="MYTAG=xxx"          :set environment variable
+        -e, --env="MYTAG=xxx"      :set environment variable
         --env-file=<file>          :read environment variables from file
         --hostauth                 :get user account and group from host
         --containerauth            :use container passwd and group directly
@@ -1875,7 +2809,7 @@ class UdockerCLI(object):
         --name=<container-name>    :set or change the name of the container
         --bindhome                 :bind the home directory into the container
         --kernel=<kernel-id>       :simulate this Linux kernel version
-        --device=/dev/xxx          :pass device to container (R1 mode only)
+        --device=<path>  :Add a host device to the container (R modes)
         --location=<container-dir> :use container outside the repository
         --banner                   :print the container startup banner
         --entrypoint               :override the container metadata entrypoint
@@ -1883,15 +2817,19 @@ class UdockerCLI(object):
         --pull=<when>              :when to pull (missing|never|always|reuse)
         --httpproxy=<proxy>        :use http proxy, see udocker pull --help
         -d, --detach               :run in background (all execution modes)
-        -i, --interactive          :keep stdin attached when it is not a tty
+        -i, --interactive          :keep stdin open for attach (-d) or a pipe
         -t, --tty                  :allocate a pseudo terminal
         --dns=<addr>               :set the container DNS server (repeatable)
         --dns-search=<domain>      :set the container DNS search domain
         --volumes-from=<container> :copy volume bindings of a container
-        --hostname=<name>          :set the container hostname
+        -h, --hostname=<name>       :set the container hostname
         --add-host=<host:ip>       :add a line to the container /etc/hosts
         --label=<key=value>        :set a container label (repeatable)
         --ulimit=<name=soft[:hard]>:set a resource limit (repeatable)
+        -m, --memory=<size>        :memory limit (RLIMIT_AS approximation)
+        --pids-limit=<n>           :max processes (user namespace + rlimit)
+        --cpus=<n>                 :CPU quota in CPUs (best-effort throttle)
+        -c, --cpu-shares=<n>       :relative CPU weight (mapped to nice)
         --stop-signal=<signal>     :signal sent by stop (default image value)
         --stop-timeout=<seconds>   :seconds stop waits before killing
         --health-cmd=<command>     :healthcheck command (NONE disables)
@@ -1900,14 +2838,14 @@ class UdockerCLI(object):
         --health-retries=<n>       :failures before unhealthy (default 3)
         --health-start-period=<t>  :grace period before failures count
 
-        Only available in Rn execution modes:
-        --device=/dev/xxx          :pass device to container (R1 mode only)
-
         Port publishing:
-        --publish=<hport:cport>    :map container TCP/IP <cport> into <hport>
-        --publish-all              :map the exposed ports to random host ports
-        In Pn modes publishing is done by PRoot, in Fn/Rn/Sn modes -p is
-        implemented with a userspace TCP forwarder (no privileges needed).
+        -p, --publish=<hport:cport>:map container TCP <cport> into <hport>
+        --publish=<ip:hport:cport>  :listen on <ip> in F/R/S modes
+        -P, --publish-all          :map the exposed ports to random host ports
+        A missing host port is allocated. Host ports below 1024 need root and
+        are refused; container ports below 1024 need a Pn execution mode. In
+        Pn modes publishing is done by PRoot, in Fn/Rn/Sn modes by a userspace
+        TCP forwarder (no privileges needed).
 
         run <container-id-or-name> executes an existing container, previously
         created from an image by using: create <repo/image:tag>
@@ -1918,6 +2856,7 @@ class UdockerCLI(object):
         container and only pull/create if the <container-name> does not exist.
         """
         self.container_started = False
+        self.usage_error = False
         # _get_run_options declares every run option first, so a space
         # separated value can never be mistaken for a positional argument
         self._get_run_options(cmdp)
@@ -1931,6 +2870,8 @@ class UdockerCLI(object):
         pull = pulls[-1] if pulls else False
         cmdp.get("--pull")          # if invoked without option
         cmdp.get("--health-start-interval=")
+        runtime = cmdp.get("--runtime=")
+        gpus = cmdp.get("--gpus=")
         cmdp.get("--index=")        # used in do_pull()
         cmdp.get("--registry=")     # used in do_pull()
         cmdp.get("--httpproxy=")    # used in do_pull()
@@ -1938,11 +2879,17 @@ class UdockerCLI(object):
         if cmdp.missing_options():  # syntax error
             return self.STATUS_ERROR
 
+        gpus_error = self._gpus_error(gpus)
+        if gpus_error:
+            Msg().err("Error:", gpus_error)
+            return self.STATUS_ERROR
+
         container_id = ""
         if Config.conf['location']:
             pass
         elif not container_or_image:
-            Msg().err("Error: must specify container_id or image:tag")
+            self.usage_error = True
+            docker_usage_error("run")
             return self.STATUS_ERROR
         else:
             if pull == "reuse" and name:
@@ -1956,7 +2903,17 @@ class UdockerCLI(object):
                         self.localrepo.cd_imagerepo(imagerepo, tag)):
                     container_id = self._create(imagerepo + ":" + tag)
                     created = bool(container_id)
+                if pull == "never" and imagerepo and not container_id:
+                    Msg().err(
+                        "%s: Error response from daemon: No such image: %s"
+                        "\n\nRun '%s run --help' for more information" %
+                        (PROGRAM_NAME, self._familiar_name(imagerepo, tag),
+                         PROGRAM_NAME))
+                    return self.STATUS_ERROR
                 if pull != "never" and (not container_id or pull == "always"):
+                    if imagerepo and not container_id:
+                        Msg().err("Unable to find image '%s' locally" %
+                                  self._familiar_name(imagerepo, tag))
                     self.do_pull(cmdp)
                     if self.localrepo.cd_imagerepo(imagerepo, tag):
                         container_id = self._create(imagerepo + ":" + tag)
@@ -1976,6 +2933,16 @@ class UdockerCLI(object):
             Msg().err("Error: image or container not found:",
                       container_or_image)
             return self.STATUS_ERROR
+        if runtime:
+            runtime_error = self._apply_runtime(runtime, container_id)
+            if runtime_error:
+                Msg().err("Error:", runtime_error)
+                return self.STATUS_ERROR
+        if gpus:
+            gpus_error = self._apply_gpus(gpus, container_id)
+            if gpus_error:
+                Msg().err("Error:", gpus_error)
+                return self.STATUS_ERROR
         exec_mode = ExecutionMode(self.localrepo, container_id)
         exec_engine = exec_mode.get_engine()
         if not exec_engine:
@@ -1986,11 +2953,42 @@ class UdockerCLI(object):
         opt = exec_engine.opt
         if not isinstance(opt, dict):
             opt = {}
+        security_error = self._apply_security_options(
+            opt, exec_mode.get_mode())
+        if security_error:
+            Msg().err("Error:", security_error)
+            return self.STATUS_ERROR
+        namespace_error = self._apply_namespaces(opt, exec_mode.get_mode())
+        if namespace_error:
+            Msg().err("Error:", namespace_error)
+            return self.STATUS_ERROR
+        network_error = self._apply_network(opt, exec_mode.get_mode())
+        if network_error:
+            Msg().err("Error:", network_error)
+            return self.STATUS_ERROR
+        publish_error = self._apply_publish(opt, exec_mode.get_mode())
+        if publish_error:
+            Msg().err("Error:", publish_error)
+            return self.STATUS_ERROR
+        shm_error = self._apply_shm_size(opt, exec_mode.get_mode())
+        if shm_error:
+            Msg().err("Error:", shm_error)
+            return self.STATUS_ERROR
         mount_error = self._expand_mounts(opt)
         if mount_error:
             Msg().err("Error:", mount_error)
             return self.STATUS_ERROR
+        if opt.get("readonly") and str(exec_mode.get_mode()) == "S1":
+            Msg().err("Error: --read-only is not supported in S1;"
+                      " use a P, F or R execution mode")
+            return self.STATUS_ERROR
         monitor = bool(opt.get("restartmonitor"))
+        container_dir = ""
+        if not Config.conf['location']:
+            container_dir = self.localrepo.cd_container(container_id)
+        if monitor and opt.get("applyupdate"):
+            # a monitor replaying a saved config applies the saved update
+            self._apply_update_limits(opt, container_dir)
         restart_policy = str(opt.get("restart") or "").strip().lower()
         if restart_policy and not self._valid_restart_policy(restart_policy):
             Msg().err("Error: invalid restart policy:", restart_policy)
@@ -1998,16 +2996,35 @@ class UdockerCLI(object):
         if delete and restart_policy not in ("", "no"):
             Msg().err("Error: --rm cannot be combined with a restart policy")
             return self.STATUS_ERROR
+        memory_error = self._apply_resource_limits(opt)
+        if memory_error:
+            Msg().err("Error:", memory_error)
+            return self.STATUS_ERROR
+        if opt.get("cpuset"):
+            try:
+                cpus = self._parse_cpuset(opt["cpuset"])
+                os.sched_setaffinity(0, cpus)
+            except (ValueError, OSError, AttributeError) as error:
+                Msg().err("Error: cannot set --cpuset-cpus:", str(error))
+                return self.STATUS_ERROR
+        if opt.get("pids", -1) > 0 and \
+                not str(exec_mode.get_mode()).startswith("R"):
+            if not self._enter_user_namespace():
+                Msg().err("Error: cannot create a user namespace for"
+                          " --pids-limit")
+                return self.STATUS_ERROR
         saved_environ = dict(os.environ) if monitor else {}
         monitor_argv = list(sys.argv) if monitor else []
-        container_dir = ""
-        if not Config.conf['location']:
-            container_dir = self.localrepo.cd_container(container_id)
         if not self._expand_volumes_from(exec_engine):
             return self.STATUS_ERROR
-        self._write_cidfile(opt.get("cidfile"), container_id)
+        if not self._setup_tmpfs(opt, container_dir):
+            return self.STATUS_ERROR
+        self._write_cidfile(opt.get("cidfile"),
+                            container_hex_id(container_id))
         self._save_run_volumes(container_dir, opt.get("vol") or [])
         self._save_run_command(container_dir, opt)
+        self._save_run_options(container_dir, opt)
+        self._save_gpus(container_dir, gpus)
         self._save_labels(container_dir,
                           self._labels_with_files(opt))
         self._save_stop_config(
@@ -2020,28 +3037,42 @@ class UdockerCLI(object):
             supervisor.write_health_config(container_dir, health_config)
         if not self._expand_publish_all(exec_engine, container_id):
             return self.STATUS_ERROR
+        if not opt.get("applyupdate") and container_dir:
+            self._reset_update_limits(opt, container_dir)
         portsmap = opt.get("portsmap") or []
         if detach:
-            if opt.get("interactive"):
-                Msg().out("Warning: -i is ignored with -d: there is no "
-                          "terminal to attach to", l=Msg.WAR)
             return self._run_detached(container_id, container_dir,
                                       container_or_image, exec_mode, delete,
                                       ports=portsmap,
-                                      netcoop=bool(opt.get("netcoop")))
+                                      netcoop=bool(opt.get("netcoop")),
+                                      interactive=bool(opt.get("interactive")))
+        if opt.get("nice") is not None:
+            try:
+                os.setpriority(os.PRIO_PROCESS, 0, opt["nice"])
+            except (AttributeError, OSError) as error:
+                Msg().err("Error: cannot apply --cpu-shares:", str(error))
+                return self.STATUS_ERROR
         forwarder = self._start_port_forwarder(exec_engine, exec_mode)
         if forwarder is False:
             Msg().err("Error: cannot publish container ports")
             return self.STATUS_ERROR
         self._write_state(container_dir, "running", ports=portsmap)
-        if health_config and self._is_runc_mode(container_id):
-            (dummy, health_executable) = self._runc_engine(container_id)
-            if health_executable:
+        if health_config:
+            runner = self._healthcheck_runner(container_id, container_dir)
+            if runner is not None:
                 threading.Thread(
                     target=supervisor.healthcheck_loop,
-                    args=(container_dir, health_executable),
+                    args=(container_dir, runner),
                     kwargs={"topdir": Config.conf['topdir']},
                     daemon=True).start()
+        if opt.get("pids", -1) > 0:
+            offset = 0
+            if not str(exec_mode.get_mode()).startswith("R"):
+                # the engine and the monitor threads live in the same
+                # user namespace; add them so the container keeps the quota
+                offset = len(os.listdir("/proc/self/task")) + 2
+            opt.setdefault("ulimit", []).append(
+                "nproc=%d" % (opt["pids"] + offset))
         saved_limits = []
         if opt.get("ulimit"):
             try:
@@ -2055,6 +3086,14 @@ class UdockerCLI(object):
         if monitor:
             # docker logs --timestamps/--since/--until need per-line times
             supervisor.LogTee(container_dir).start()
+        limiter = None
+        if opt.get("cpus") and opt["cpus"] < (os.cpu_count() or 1):
+            quota_path = ""
+            if container_dir:
+                quota_path = os.path.join(container_dir,
+                                          cpulimit.QUOTA_NAME)
+            limiter = cpulimit.CpuLimiter(opt["cpus"], path=quota_path)
+            limiter.start()
         try:
             exit_status = exec_engine.run(container_id)
         except BaseException:
@@ -2063,6 +3102,8 @@ class UdockerCLI(object):
             self._write_state(container_dir, "interrupted")
             raise
         finally:
+            if limiter is not None:
+                limiter.stop()
             ulimits_util.restore(saved_limits)
         engine_code = getattr(exec_engine, "exit_code", 0)
         if engine_code in (126, 127):
@@ -2074,9 +3115,10 @@ class UdockerCLI(object):
         self._write_state(container_dir, "exited", exitcode=exit_status)
         if delete and not self.localrepo.isprotected_container(container_id):
             self.localrepo.del_container(container_id)
+        updated = supervisor.read_update(container_dir).get("restart")
         if (monitor and not delete and
-                self._restart_requested(restart_policy, exit_status,
-                                        container_dir)):
+                self._restart_requested(updated or restart_policy,
+                                        exit_status, container_dir)):
             Msg().out("Info: restarting container:", container_id, l=Msg.INF)
             time.sleep(1)
             for key in list(os.environ):
@@ -2085,11 +3127,24 @@ class UdockerCLI(object):
             try:
                 os.execv(sys.executable,
                          [sys.executable, "-m", "udocker.maincmd"] +
-                         monitor_argv[1:])
+                         self._update_argv(monitor_argv)[1:])
             except (OSError, ValueError):
                 pass
 
         return exit_status
+
+    @staticmethod
+    def _update_argv(argv):
+        """Mark a replayed monitor command so saved updates are applied"""
+        argv = list(argv)
+        if "--apply-update" in argv:
+            return argv
+        try:
+            position = argv.index("run") + 1
+        except ValueError:
+            position = len(argv)
+        argv.insert(position, "--apply-update")
+        return argv
 
     def _detach_argv(self, container_id, container_or_image,
                      ports=None, netcoop=False):
@@ -2102,10 +3157,15 @@ class UdockerCLI(object):
                 continue
             if arg in ("-d", "--detach"):
                 continue
+            if arg.startswith("--detach="):
+                continue
             if arg == "--name":
                 skip_next = True
                 continue
             if arg.startswith("--name="):
+                continue
+            arg = self._strip_detach_flag(arg)
+            if not arg:
                 continue
             cleaned.append(arg)
         if not cleaned:
@@ -2119,11 +3179,18 @@ class UdockerCLI(object):
             rest.insert(run_index + 1, "--nobanner")
         if "--restart-monitor" not in rest:
             rest.insert(run_index + 1, "--restart-monitor")
-        # -P was expanded by the parent: hand the explicit mappings to the
-        # monitor so it does not pick a different set of random ports
+        # -P was expanded and the missing host ports were allocated by the
+        # parent: hand the normalized mappings to the monitor so it does
+        # not pick a different set of random ports
         if not netcoop:
             rest = [arg for arg in rest
                     if arg not in ("-P", "--publish-all", "--netcoop")]
+            head = rest
+            tail = []
+            if container_or_image and container_or_image in rest:
+                position = rest.index(container_or_image)
+                (head, tail) = (rest[:position], rest[position:])
+            rest = self._strip_publish_options(head) + tail
             for offset, mapping in enumerate(ports or []):
                 rest.insert(run_index + 1 + offset,
                             "--publish=%s" % mapping)
@@ -2134,9 +3201,40 @@ class UdockerCLI(object):
                     break
         return rest
 
+    @staticmethod
+    def _strip_publish_options(argv):
+        """Drop -p/--publish tokens from the replayed option region"""
+        cleaned = []
+        skip_next = False
+        for arg in argv:
+            if skip_next:
+                skip_next = False
+                continue
+            if arg in ("-p", "--publish"):
+                skip_next = True
+                continue
+            if arg.startswith("-p=") or arg.startswith("--publish="):
+                continue
+            cleaned.append(arg)
+        return cleaned
+
+    @staticmethod
+    def _strip_detach_flag(arg):
+        """Drop d from a combined short flag group: -dit -> -it
+
+        The monitor must not detach again, so the detach flag is removed
+        even when docker users combine it (-dit, --detach=true).
+        """
+        if (arg.startswith("-") and not arg.startswith("--") and
+                len(arg) > 2 and "=" not in arg and "d" in arg and
+                all(char in "aqitdmslDPTV" for char in arg[1:])):
+            arg = "-" + arg[1:].replace("d", "")
+            return "" if arg == "-" else arg
+        return arg
+
     def _run_detached(self, container_id, container_dir,
                       container_or_image, exec_mode, delete,
-                      ports=None, netcoop=False):
+                      ports=None, netcoop=False, interactive=False):
         """Start a container in the background under the supervisor"""
         if self.localrepo.iswriteable_container(container_id) != 1:
             Msg().err("Error: container is not writable")
@@ -2154,9 +3252,10 @@ class UdockerCLI(object):
         if not argv:
             Msg().err("Error: cannot build the supervisor command line")
             return self.STATUS_ERROR
-        if not supervisor.spawn(container_id, container_dir, argv):
+        if not supervisor.spawn(container_id, container_dir, argv,
+                                interactive=interactive):
             return self.STATUS_ERROR
-        Msg().out(container_id)
+        Msg().out(container_hex_id(container_id))
         return self.STATUS_OK
 
     def _runc_engine(self, container_id):
@@ -2178,14 +3277,40 @@ class UdockerCLI(object):
         mode = ExecutionMode(self.localrepo, container_id).get_mode()
         return isinstance(mode, str) and mode.startswith("R")
 
-    def _resolve_container(self, arg):
-        """Resolve a container id or name, print an error if missing"""
+    def _healthcheck_runner(self, container_id, container_dir):
+        """Healthcheck runner: runc executable for Rn, a callable for P/F/S."""
+        if self._is_runc_mode(container_id):
+            (dummy, executable) = self._runc_engine(container_id)
+            return executable or None
+        mode = ExecutionMode(self.localrepo, container_id).get_mode()
+        if isinstance(mode, str) and mode[:1] in ("P", "F", "S"):
+            return lambda command: self._exec_health_command(
+                container_id, container_dir, command)
+        return None
+
+    def _exec_health_command(self, container_id, container_dir, command):
+        """Run one healthcheck through the P/F exec path, capture output"""
+        exec_engine = ExecutionMode(self.localrepo,
+                                    container_id).get_engine()
+        if not exec_engine:
+            return (1, "no execution engine")
+        self._apply_recorded_options(exec_engine, container_dir)
+        return exec_engine.exec_command(container_id, command,
+                                        capture=True)
+
+    def _resolve_container(self, arg, command=""):
+        """Resolve a container id or name, print a docker-shaped error"""
         if not arg:
-            Msg().err("Error: must specify a container")
+            if command == "port":
+                docker_usage_error("port", 1, 2)
+            elif command:
+                docker_usage_error(command)
+            else:
+                Msg().err("Error: must specify a container")
             return ""
         container_id = self.localrepo.get_container_id(arg)
         if not container_id:
-            Msg().err("Error: container not found:", arg)
+            docker_daemon_error("No such container: " + str(arg))
         return container_id
 
     def _stop_container(self, container_id, timeout, stop_signal="SIGTERM"):
@@ -2209,9 +3334,19 @@ class UdockerCLI(object):
         """
         start: start a container that was created with run -d
         start <container-id-or-name>
+        -a, --attach               :attach stdout/stderr and wait
+        -i, --interactive          :attach stdin too (implies -a)
+        --detach-keys=<keys>       :keys to detach when attached
         """
-        container_id = self._resolve_container(cmdp.get("P1"))
-        if cmdp.missing_options() or not container_id:
+        attach = bool(cmdp.get("-a") or cmdp.get("--attach") or
+                      cmdp.get("-i") or cmdp.get("--interactive"))
+        interactive = bool(cmdp.get("-i") or cmdp.get("--interactive"))
+        detach_keys = cmdp.get("--detach-keys=") or supervisor.DETACH_KEYS
+        container_arg = cmdp.get("P1")
+        if cmdp.missing_options():
+            return self.STATUS_ERROR
+        container_id = self._resolve_container(container_arg, "start")
+        if not container_id:
             return self.STATUS_ERROR
         container_dir = self.localrepo.cd_container(container_id)
         conf = supervisor.read_conf(container_dir)
@@ -2231,15 +3366,31 @@ class UdockerCLI(object):
             (dummy, executable) = self._runc_engine(container_id)
             if not executable:
                 return self.STATUS_ERROR
+        log_offset = 0
+        if attach:
+            try:
+                log_offset = os.path.getsize(
+                    supervisor.log_path(container_dir))
+            except OSError:
+                log_offset = 0
         supervisor.clear_stopped(container_dir)
         try:
             os.remove(os.path.join(container_dir, "restarts"))
         except OSError:
             pass
         if not supervisor.spawn(container_id, container_dir,
-                                conf["argv"], truncate=False):
+                                self._update_argv(conf["argv"]),
+                                truncate=False,
+                                interactive=conf.get("stdin")):
             return self.STATUS_ERROR
-        Msg().out(container_id)
+        if attach:
+            return supervisor.attach(
+                container_dir, no_stdin=not interactive,
+                detach_keys=detach_keys, offset=log_offset,
+                replay_exited=True,
+                kill_func=self._signal_container(container_id,
+                                                 container_dir))
+        Msg().out(container_arg)
         return self.STATUS_OK
 
     def do_pause(self, cmdp):
@@ -2247,8 +3398,11 @@ class UdockerCLI(object):
         pause: pause all processes of a running container
         pause <container-id-or-name>
         """
-        container_id = self._resolve_container(cmdp.get("P1"))
-        if cmdp.missing_options() or not container_id:
+        container_arg = cmdp.get("P1")
+        if cmdp.missing_options():
+            return self.STATUS_ERROR
+        container_id = self._resolve_container(container_arg, "pause")
+        if not container_id:
             return self.STATUS_ERROR
         container_dir = self.localrepo.cd_container(container_id)
         state = supervisor.read_state(container_dir)
@@ -2261,7 +3415,7 @@ class UdockerCLI(object):
         if not supervisor.pause(container_dir):
             Msg().err("Error: cannot pause container:", container_id)
             return self.STATUS_ERROR
-        Msg().out(container_id)
+        Msg().out(container_arg)
         return self.STATUS_OK
 
     def do_unpause(self, cmdp):
@@ -2269,8 +3423,11 @@ class UdockerCLI(object):
         unpause: resume a paused container
         unpause <container-id-or-name>
         """
-        container_id = self._resolve_container(cmdp.get("P1"))
-        if cmdp.missing_options() or not container_id:
+        container_arg = cmdp.get("P1")
+        if cmdp.missing_options():
+            return self.STATUS_ERROR
+        container_id = self._resolve_container(container_arg, "unpause")
+        if not container_id:
             return self.STATUS_ERROR
         container_dir = self.localrepo.cd_container(container_id)
         state = supervisor.read_state(container_dir)
@@ -2280,7 +3437,7 @@ class UdockerCLI(object):
         if not supervisor.unpause(container_dir):
             Msg().err("Error: cannot unpause container:", container_id)
             return self.STATUS_ERROR
-        Msg().out(container_id)
+        Msg().out(container_arg)
         return self.STATUS_OK
 
     def do_stop(self, cmdp):
@@ -2292,8 +3449,11 @@ class UdockerCLI(object):
         timeout = (cmdp.get("-t=") or cmdp.get("--time=") or
                    cmdp.get("--timeout="))
         signal_opt = cmdp.get("-s=") or cmdp.get("--signal=")
-        container_id = self._resolve_container(cmdp.get("P1"))
-        if cmdp.missing_options() or not container_id:
+        container_arg = cmdp.get("P1")
+        if cmdp.missing_options():
+            return self.STATUS_ERROR
+        container_id = self._resolve_container(container_arg, "stop")
+        if not container_id:
             return self.STATUS_ERROR
         container_dir = self.localrepo.cd_container(container_id)
         stop_config = self._stop_config(container_dir)
@@ -2309,7 +3469,7 @@ class UdockerCLI(object):
             return self.STATUS_ERROR
         if self._stop_container(container_id, timeout, stop_signal) != 0:
             return self.STATUS_ERROR
-        Msg().out(container_id)
+        Msg().out(container_arg)
         return self.STATUS_OK
 
     def do_restart(self, cmdp):
@@ -2321,8 +3481,11 @@ class UdockerCLI(object):
         timeout = (cmdp.get("-t=") or cmdp.get("--time=") or
                    cmdp.get("--timeout="))
         signal_opt = cmdp.get("-s=") or cmdp.get("--signal=")
-        container_id = self._resolve_container(cmdp.get("P1"))
-        if cmdp.missing_options() or not container_id:
+        container_arg = cmdp.get("P1")
+        if cmdp.missing_options():
+            return self.STATUS_ERROR
+        container_id = self._resolve_container(container_arg, "restart")
+        if not container_id:
             return self.STATUS_ERROR
         container_dir = self.localrepo.cd_container(container_id)
         stop_config = self._stop_config(container_dir)
@@ -2350,9 +3513,11 @@ class UdockerCLI(object):
         except OSError:
             pass
         if not supervisor.spawn(container_id, container_dir,
-                                conf["argv"], truncate=False):
+                                self._update_argv(conf["argv"]),
+                                truncate=False,
+                                interactive=conf.get("stdin")):
             return self.STATUS_ERROR
-        Msg().out(container_id)
+        Msg().out(container_arg)
         return self.STATUS_OK
 
     def do_kill(self, cmdp):
@@ -2362,8 +3527,11 @@ class UdockerCLI(object):
         -s, --signal=<signal>      :signal to send (default KILL)
         """
         sig = cmdp.get("-s=") or cmdp.get("--signal=") or "KILL"
-        container_id = self._resolve_container(cmdp.get("P1"))
-        if cmdp.missing_options() or not container_id:
+        container_arg = cmdp.get("P1")
+        if cmdp.missing_options():
+            return self.STATUS_ERROR
+        container_id = self._resolve_container(container_arg, "kill")
+        if not container_id:
             return self.STATUS_ERROR
         container_dir = self.localrepo.cd_container(container_id)
         if not supervisor.is_running(container_dir):
@@ -2384,7 +3552,7 @@ class UdockerCLI(object):
         if status != 0:
             Msg().err("Error: cannot signal container")
             return self.STATUS_ERROR
-        Msg().out(container_id)
+        Msg().out(container_arg)
         return self.STATUS_OK
 
     @staticmethod
@@ -2434,7 +3602,8 @@ class UdockerCLI(object):
         -u, --user=<user>          :run as user or uid[:gid]
         -w, --workdir=<dir>        :working directory in the container
         -e, --env=<VAR=VALUE>      :set environment variable (repeatable)
-        -t                         :allocate a tty
+        -i, --interactive          :keep stdin attached
+        -t, --tty                  :allocate a tty
         """
         cmdp.declare_options("-u= -w= -e= -t -i")
         user = cmdp.get("-u=") or cmdp.get("--user=")
@@ -2444,16 +3613,15 @@ class UdockerCLI(object):
         env_vars.extend(cmdp.get("--env=", "CMD_OPT", True))
         for env_file in cmdp.get("--env-file=", "CMD_OPT", True):
             env_vars.extend(self._read_env_file(env_file))
-        tty = bool(cmdp.get("-t") or cmdp.get("--tty")) and \
-            sys.stdout.isatty()
-        cmdp.get("-i")
-        cmdp.get("--interactive")
-        container_id = self._resolve_container(cmdp.get("P1"))
+        tty = bool(cmdp.get("-t") or cmdp.get("--tty"))
+        interactive = bool(cmdp.get("-i") or cmdp.get("--interactive"))
+        container_arg = cmdp.get("P1")
         command = cmdp.get("P+")
-        if cmdp.missing_options() or not container_id:
+        if not container_arg or not command:
+            docker_usage_error("exec", 2)
             return self.STATUS_ERROR
-        if not command:
-            Msg().err("Error: must specify a command to execute")
+        container_id = self._resolve_container(container_arg)
+        if cmdp.missing_options():
             return self.STATUS_ERROR
         container_dir = self.localrepo.cd_container(container_id)
         if detach:
@@ -2476,27 +3644,82 @@ class UdockerCLI(object):
             return supervisor.exec_command(
                 container_dir, executable, command, user=run_user,
                 workdir=workdir, env_vars=env_vars, tty=tty,
-                topdir=Config.conf['topdir'])
-        if not (isinstance(mode, str) and mode[:1] in ("P", "F")):
-            Msg().err("Error: exec is supported in P, F and R modes;"
-                      " singularity is not supported")
+                topdir=Config.conf['topdir'],
+                no_new_privs=bool(self._recorded_run_options(container_dir)
+                                  .get("nonewprivs")))
+        if not (isinstance(mode, str) and mode[:1] in ("P", "F", "S")):
+            Msg().err("Error: exec is supported in P, F, R and S modes")
             return self.STATUS_ERROR
-        if user:
-            Msg().out("Warning: -u is only honoured in R modes, ignored",
-                      l=Msg.WAR)
         engine = exec_mode.get_engine()
         if not engine:
             Msg().err("Error: no execution engine for this execmode")
             return self.STATUS_ERROR
+        self._apply_recorded_options(engine, container_dir)
         engine.opt.setdefault("kernel", "")
         engine.opt.setdefault("netcoop", False)
         engine.opt.setdefault("platform", "")
+        engine.opt["tty"] = tty
+        engine.opt["interactive"] = interactive
+        if user and isinstance(mode, str) and mode[:1] == "S":
+            Msg().out("Warning: --user is not supported in S1 mode;",
+                      "the command runs as the host user", l=Msg.WAR)
+            user = ""
+        if user:
+            engine.opt["user"] = user
         status = engine.exec_command(container_id, command,
                                      cwd=workdir or "",
                                      env_vars=env_vars)
         if getattr(engine, "exit_code", 0) in (126, 127):
             return engine.exit_code
         return status
+
+    def do_attach(self, cmdp):
+        """
+        attach: attach to the stdio of a running container
+        attach [options] <container-id-or-name>
+        --detach-keys=<keys>       :keys to detach (default ctrl-p,ctrl-q)
+        --no-stdin                 :do not attach stdin
+        --sig-proxy=<true|false>   :forward received signals (default true)
+
+        Output is followed from the container log, stdin is written to the
+        container only if it was started with -i (run -d -i ...). The
+        detached container must be started with -d. Detach with the key
+        sequence; the command returns the container exit code when the
+        container stops.
+        """
+        cmdp.declare_options("--detach-keys= --sig-proxy= --no-stdin")
+        detach_keys = cmdp.get("--detach-keys=") or supervisor.DETACH_KEYS
+        no_stdin = bool(cmdp.get("--no-stdin"))
+        proxy_value = cmdp.get("--sig-proxy=")
+        sig_proxy = True
+        if proxy_value not in (False, None):
+            sig_proxy = str(proxy_value).lower() not in ("false", "0", "no")
+        container_arg = cmdp.get("P1")
+        if cmdp.missing_options():
+            return self.STATUS_ERROR
+        container_id = self._resolve_container(container_arg, "attach")
+        if not container_id:
+            return self.STATUS_ERROR
+        container_dir = self.localrepo.cd_container(container_id)
+        if not container_dir:
+            Msg().err("Error: container not found:", container_id)
+            return self.STATUS_ERROR
+        return supervisor.attach(
+            container_dir, no_stdin=no_stdin, detach_keys=detach_keys,
+            sig_proxy=sig_proxy,
+            kill_func=self._signal_container(container_id, container_dir))
+
+    def _signal_container(self, container_id, container_dir):
+        """Build the callback that forwards attach's signals to a container"""
+        def _forward(sig):
+            if self._is_runc_mode(container_id):
+                (dummy, executable) = self._runc_engine(container_id)
+                if executable:
+                    supervisor.kill(container_dir, executable, sig,
+                                    Config.conf['topdir'])
+                    return
+            supervisor.signal_monitor(container_dir, sig)
+        return _forward
 
     def do_logs(self, cmdp):
         """
@@ -2515,8 +3738,11 @@ class UdockerCLI(object):
         until = _parse_time_arg(cmdp.get("--until="))
         timestamps = bool(cmdp.get("-t") or cmdp.get("--timestamps"))
         cmdp.get("--details")
-        container_id = self._resolve_container(cmdp.get("P1"))
-        if cmdp.missing_options() or not container_id:
+        container_arg = cmdp.get("P1")
+        if cmdp.missing_options():
+            return self.STATUS_ERROR
+        container_id = self._resolve_container(container_arg, "logs")
+        if not container_id:
             return self.STATUS_ERROR
         container_dir = self.localrepo.cd_container(container_id)
         return supervisor.logs(container_dir, follow, tail, since, until,
@@ -2529,8 +3755,11 @@ class UdockerCLI(object):
         --timeout=<seconds>        :give up after this timeout
         """
         timeout = cmdp.get("--timeout=")
-        container_id = self._resolve_container(cmdp.get("P1"))
-        if cmdp.missing_options() or not container_id:
+        container_arg = cmdp.get("P1")
+        if cmdp.missing_options():
+            return self.STATUS_ERROR
+        container_id = self._resolve_container(container_arg, "wait")
+        if not container_id:
             return self.STATUS_ERROR
         container_dir = self.localrepo.cd_container(container_id)
         supervisor.reconcile(container_dir)
@@ -2541,22 +3770,102 @@ class UdockerCLI(object):
         Msg().out(exitcode)
         return self.STATUS_OK
 
-    def _prune_force(self, cmdp):
-        """Accept -f/--force before or after a prune subcommand"""
-        force = bool(cmdp.get("-f") or cmdp.get("--force"))
-        for position in ("P2", "P3"):
-            if cmdp.get(position) in ("-f", "--force"):
-                force = True
-        return force
+    @staticmethod
+    def _prune_args(cmdp, allow_all=True, allow_volumes=True):
+        """Parse the flags and --filter values of a prune command
+
+        Docker accepts the flags in any order after the subcommand, so the
+        raw command block is scanned instead of the CmdParser getters, which
+        stop at the first positional argument. Returns (flags, filters,
+        error) and consumes the block.
+        """
+        tokens = cmdp.command_args()
+        cmdp.consume_all()
+        flags = set()
+        filters = []
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
+            if token in ("-f", "--force"):
+                flags.add("force")
+            elif allow_all and token in ("-a", "--all"):
+                flags.add("all")
+            elif allow_volumes and token == "--volumes":
+                flags.add("volumes")
+            elif token == "--filter":
+                index += 1
+                if index >= len(tokens):
+                    return (None, None, "option requires a value: --filter")
+                filters.append(tokens[index])
+            elif token.startswith("--filter="):
+                filters.append(token.split("=", 1)[1])
+            elif token == "prune":
+                pass        # group subcommand: container prune, image prune
+            elif token.startswith("-"):
+                return (None, None, "unknown option: %s" % token)
+            else:
+                return (None, None, "unexpected argument: %s" % token)
+            index += 1
+        return (flags, filters, "")
+
+    @staticmethod
+    def _parse_prune_filters(filters, allow_dangling=False):
+        """Map docker prune filters to (until, labels, dangling)
+
+        Raises ValueError with the invalid filter message, so that an
+        unsupported filter never silently widens what gets deleted.
+        """
+        until = None
+        labels = []
+        dangling = None
+        for item in filters or []:
+            text = str(item).strip()
+            if "=" not in text:
+                raise ValueError("invalid filter '%s'" % text)
+            (key, value) = text.split("=", 1)
+            key = key.strip()
+            if key == "until":
+                until = _parse_time_arg(value)
+                if until is None:
+                    raise ValueError("invalid filter 'until=%s'" % value)
+            elif key == "label":
+                if not value:
+                    raise ValueError("invalid filter 'label='")
+                if "=" in value:
+                    (label_key, label_value) = value.split("=", 1)
+                else:
+                    (label_key, label_value) = (value, None)
+                if not label_key:
+                    raise ValueError("invalid filter 'label=%s'" % value)
+                labels.append((label_key, label_value))
+            elif key == "dangling" and allow_dangling:
+                if value not in ("true", "false"):
+                    raise ValueError("invalid filter 'dangling=%s'" % value)
+                dangling = value == "true"
+            else:
+                raise ValueError("invalid filter '%s'" % key)
+        return (until, labels, dangling)
+
+    def _prune_filters(self, filters, allow_dangling=False):
+        """Parse prune filters, print the error and return None on failure"""
+        try:
+            return self._parse_prune_filters(filters,
+                                             allow_dangling=allow_dangling)
+        except ValueError as error:
+            Msg().err("Error:", str(error))
+            return None
 
     def do_top(self, cmdp):
         """
         top: display the running processes of a container
         top <container-id-or-name> [ps options]
         """
-        container_id = self._resolve_container(cmdp.get("P1"))
+        container_arg = cmdp.get("P1")
         ps_args = cmdp.get("P+")
-        if cmdp.missing_options() or not container_id:
+        if cmdp.missing_options():
+            return self.STATUS_ERROR
+        container_id = self._resolve_container(container_arg, "top")
+        if not container_id:
             return self.STATUS_ERROR
         container_dir = self.localrepo.cd_container(container_id)
         return extras.print_top(container_dir, container_id, ps_args)
@@ -2587,7 +3896,7 @@ class UdockerCLI(object):
         else:
             containers = []
             for name in names:
-                container_id = self._resolve_container(name)
+                container_id = self._resolve_container(name, "stats")
                 if not container_id:
                     return self.STATUS_ERROR
                 containers.append((container_id,
@@ -2599,8 +3908,11 @@ class UdockerCLI(object):
         diff: inspect changes to a container filesystem
         diff <container-id-or-name>
         """
-        container_id = self._resolve_container(cmdp.get("P1"))
-        if cmdp.missing_options() or not container_id:
+        container_arg = cmdp.get("P1")
+        if cmdp.missing_options():
+            return self.STATUS_ERROR
+        container_id = self._resolve_container(container_arg, "diff")
+        if not container_id:
             return self.STATUS_ERROR
         return extras.print_diff(self.localrepo, container_id)
 
@@ -2609,12 +3921,15 @@ class UdockerCLI(object):
         port: list the published ports of a container
         port <container-id-or-name> [private-port[/proto]]
         """
-        container_id = self._resolve_container(cmdp.get("P1"))
+        container_arg = cmdp.get("P1")
         mapping = cmdp.get("P2")
-        if cmdp.missing_options() or not container_id:
+        if cmdp.missing_options():
+            return self.STATUS_ERROR
+        container_id = self._resolve_container(container_arg, "port")
+        if not container_id:
             return self.STATUS_ERROR
         container_dir = self.localrepo.cd_container(container_id)
-        return extras.print_ports(container_dir, mapping)
+        return extras.print_ports(container_dir, mapping, container_arg)
 
     def do_system(self, cmdp):
         """
@@ -2637,14 +3952,19 @@ class UdockerCLI(object):
                 return self.STATUS_ERROR
             return extras.print_system_df(self.localrepo, output_format)
         if subcmd == "prune":
-            force = self._prune_force(cmdp)
-            cmdp.get("-a")
-            cmdp.get("--all")
-            cmdp.get("--volumes")
-            cmdp.get("--filter=", "CMD_OPT", True)
-            if cmdp.missing_options():
+            (flags, filters, error) = self._prune_args(cmdp)
+            if error:
+                Msg().err("Error:", error)
                 return self.STATUS_ERROR
-            return extras.system_prune(self.localrepo, "all", force)
+            parsed = self._prune_filters(filters)
+            if parsed is None:
+                return self.STATUS_ERROR
+            (until, labels, dummy) = parsed
+            return extras.system_prune(self.localrepo, "all",
+                                       "force" in flags,
+                                       all_images="all" in flags,
+                                       volumes="volumes" in flags,
+                                       until=until, labels=labels)
         if not subcmd:
             Msg().err("Error: system requires a subcommand: df, prune")
             return self.STATUS_ERROR
@@ -2664,14 +3984,19 @@ class UdockerCLI(object):
             return self.STATUS_OK
         subcmd = cmdp.get("P1")
         if subcmd == "prune":
-            args = cmdp.get("P*") or []
-            if args and args[0] == subcmd:
-                args = args[1:]
-            force = "-f" in args or "--force" in args
-            dummy = "-a" in args or "--all" in args
-            if cmdp.missing_options():
+            (flags, filters, error) = self._prune_args(cmdp)
+            if error:
+                Msg().err("Error:", error)
                 return self.STATUS_ERROR
-            return extras.system_prune(self.localrepo, "images", force)
+            parsed = self._prune_filters(filters, allow_dangling=True)
+            if parsed is None:
+                return self.STATUS_ERROR
+            (until, labels, dangling) = parsed
+            return extras.system_prune(self.localrepo, "images",
+                                       "force" in flags,
+                                       all_images="all" in flags,
+                                       dangling=dangling, until=until,
+                                       labels=labels)
         if subcmd in (None, "ls", "list"):
             Msg().err("Error: use 'udocker images' to list images")
             return self.STATUS_ERROR
@@ -2683,23 +4008,37 @@ class UdockerCLI(object):
     def do_container_prune(self, cmdp):
         """
         container prune: remove all stopped containers
-        container prune [-f] [--filter=...]
+        container prune [-f] [--filter=until=...] [--filter=label=...]
         """
-        cmdp.get("--filter=", "CMD_OPT", True)
-        force = self._prune_force(cmdp)
-        if cmdp.missing_options():
+        (flags, filters, error) = self._prune_args(cmdp, allow_volumes=False)
+        if error:
+            Msg().err("Error:", error)
             return self.STATUS_ERROR
-        return extras.system_prune(self.localrepo, "containers", force)
+        parsed = self._prune_filters(filters)
+        if parsed is None:
+            return self.STATUS_ERROR
+        (until, labels, dummy) = parsed
+        return extras.system_prune(self.localrepo, "containers",
+                                   "force" in flags, until=until,
+                                   labels=labels)
 
     def do_prune(self, cmdp):
         """
         prune: remove stopped containers and unused images
-        prune [-f]
+        prune [-a] [-f] [--volumes] [--filter=until=...] [--filter=label=...]
         """
-        force = self._prune_force(cmdp)
-        if cmdp.missing_options():
+        (flags, filters, error) = self._prune_args(cmdp)
+        if error:
+            Msg().err("Error:", error)
             return self.STATUS_ERROR
-        return extras.system_prune(self.localrepo, "all", force)
+        parsed = self._prune_filters(filters)
+        if parsed is None:
+            return self.STATUS_ERROR
+        (until, labels, dummy) = parsed
+        return extras.system_prune(self.localrepo, "all", "force" in flags,
+                                   all_images="all" in flags,
+                                   volumes="volumes" in flags,
+                                   until=until, labels=labels)
 
     NETWORKS = ("host", "none")
 
@@ -2730,6 +4069,8 @@ class UdockerCLI(object):
     def do_network(self, cmdp):
         """
         network: manage docker networks (rootless: host and none only)
+        -f, --filter filter       :Provide filter values (e.g. 'driver=host')
+        -q, --quiet               :Only display network IDs
         network ls [--format=json]     :list the available networks
         network inspect <name> [<name>]:print network metadata
         network create|rm|connect|disconnect :not available without root
@@ -2738,23 +4079,89 @@ class UdockerCLI(object):
         subcmd = raw[0] if raw else None
         args = []
         output_format = ""
+        filters = []
+        quiet = False
+        listing = subcmd in ("ls", "list")
+        inspecting = subcmd == "inspect"
+        page = "network ls" if listing else "network inspect"
         index = 1
         while index < len(raw):
             arg = raw[index]
+            name = arg.split("=", 1)[0]
             if arg.startswith("--format="):
                 output_format = arg.split("=", 1)[1]
-            elif arg.startswith("-f="):
-                output_format = arg.split("=", 1)[1]
-            elif arg in ("--format", "-f") and index + 1 < len(raw):
+            elif listing and (arg.startswith("--filter=") or
+                              arg.startswith("-f=")):
+                filters.append(arg.split("=", 1)[1])
+            elif listing and arg in ("--filter", "-f") and \
+                    index + 1 < len(raw):
+                index += 1
+                filters.append(raw[index])
+            elif listing and arg in ("-q", "--quiet"):
+                quiet = True
+            elif listing and arg == "--no-trunc":
+                pass
+            elif listing and arg == "--format" and index + 1 < len(raw):
                 index += 1
                 output_format = raw[index]
+            elif not listing and arg.startswith("-f="):
+                output_format = arg.split("=", 1)[1]
+            elif not listing and arg in ("--format", "-f") and \
+                    index + 1 < len(raw):
+                index += 1
+                output_format = raw[index]
+            elif inspecting and arg in ("-v", "--verbose"):
+                pass
             elif not arg.startswith("-"):
                 args.append(arg)
+            elif listing or inspecting:
+                docker_flag_error(page, name)
+                return self.STATUS_USAGE
             index += 1
         if subcmd in ("ls", "list"):
+            grouped = {}
+            for item in filters:
+                if "=" not in item:
+                    docker_daemon_error("invalid filter '%s'" % item)
+                    return self.STATUS_ERROR
+                key, value = item.split("=", 1)
+                if key not in ("name", "id", "driver", "scope", "type",
+                               "label", "dangling") or not value:
+                    docker_daemon_error("invalid filter '%s'" % key)
+                    return self.STATUS_ERROR
+                if key == "dangling" and value not in ("true", "false"):
+                    docker_daemon_error("invalid filter 'dangling'")
+                    return self.STATUS_ERROR
+                if key == "type" and value not in ("builtin", "custom"):
+                    docker_daemon_error("invalid filter 'type'")
+                    return self.STATUS_ERROR
+                grouped.setdefault(key, []).append(value)
+
+            def _matches(network, key, value):
+                if key == "name":
+                    return value.lower() in network["Name"].lower()
+                if key == "id":
+                    return network["Id"].startswith(value.lower())
+                if key == "driver":
+                    return network["Driver"] == value
+                if key == "scope":
+                    return network["Scope"] == value
+                if key == "type":
+                    return value == "builtin"
+                if key == "dangling":
+                    return value == "false"   # stub networks never dangle
+                return False                  # stub networks have no labels
+
             networks = [self._network_data(name)
                         for name in self.NETWORKS]
-            if output_format == "json":
+            networks = [network for network in networks
+                        if all(any(_matches(network, key, value)
+                                   for value in values)
+                               for (key, values) in grouped.items())]
+            if quiet:
+                for network in networks:
+                    Msg().out(network["Id"])
+            elif output_format == "json":
                 for network in networks:
                     Msg().out(json.dumps(network, sort_keys=True))
             elif output_format and output_format != "table":
@@ -2813,18 +4220,17 @@ class UdockerCLI(object):
             cmdp.consume_all()
             Msg().out(self.do_volume.__doc__)
             return self.STATUS_OK
-        cmdp.declare_options("--format= --filter=")
+        cmdp.declare_options("--format=")
         subcmd = cmdp.get("P1")
         args = cmdp.get("P*") or []
-        cmdp.get("--format=")
-        cmdp.get("--filter=", "CMD_OPT", True)
+        listing_format = cmdp.get("--format=") or ""
         args = args[1:]
         force = ("-f" in args) or ("--force" in args)
+        all_volumes = ("-a" in args) or ("--all" in args)
         names = [arg for arg in args if not arg.startswith("-")]
         if subcmd == "create":
             return self._volume_create(args)
         if subcmd in ("ls", "list"):
-            listing_format = self._argv_option("--format") or ""
             if not listing_format:
                 for arg in args:
                     if arg.startswith("--format="):
@@ -2835,15 +4241,48 @@ class UdockerCLI(object):
         if subcmd == "inspect":
             return self._volume_inspect(names)
         if subcmd == "rm":
+            unknown = self._volume_unknown_option(args, ("-f", "--force"))
+            if unknown:
+                Msg().err("Error: unknown volume rm option:", unknown)
+                return self.STATUS_ERROR
             return self._volume_rm(names, force)
         if subcmd == "prune":
-            return self._volume_prune(force)
+            unknown = self._volume_unknown_option(
+                args, ("-f", "--force", "-a", "--all"))
+            if unknown:
+                Msg().err("Error: unknown volume prune option:", unknown)
+                return self.STATUS_ERROR
+            return self._volume_prune(force, all_volumes)
+        if subcmd == "update":
+            Msg().err("Error: volume update needs cluster volumes, "
+                      "not available rootless")
+            return self.STATUS_ERROR
         if not subcmd:
             Msg().err("Error: volume requires a subcommand:"
                       " create, ls, inspect, rm, prune")
             return self.STATUS_ERROR
         Msg().err("Error: unknown volume subcommand:", subcmd)
         return self.STATUS_ERROR
+
+    @staticmethod
+    def _volume_unknown_option(args, allowed):
+        """First option a volume subcommand does not take, None otherwise"""
+        for arg in args:
+            if not arg.startswith("-") or arg == "-":
+                continue
+            if arg.split("=", 1)[0] in allowed:
+                continue
+            return arg
+        return None
+
+    @staticmethod
+    def _volume_label(item):
+        """Parse one key=value volume label, None when it is invalid"""
+        (key, sep, value) = item.partition("=")
+        if not sep or not key:
+            Msg().err("Error: invalid label, expected key=value:", item)
+            return None
+        return (key, value)
 
     def _volume_create(self, args):
         """Create a named volume, like docker volume create"""
@@ -2861,14 +4300,20 @@ class UdockerCLI(object):
                 driver = args[index]
             elif arg.startswith("--driver=") or arg.startswith("-d="):
                 driver = arg.split("=", 1)[1]
-            elif arg.startswith("--label="):
-                item = arg.split("=", 1)[1]
-                (key, sep, value) = item.partition("=")
-                if not sep or not key:
-                    Msg().err("Error: invalid label, expected key=value:",
-                              item)
+            elif arg == "--label":
+                index += 1
+                if index >= len(args):
+                    Msg().err("Error: option requires a value:", arg)
                     return self.STATUS_ERROR
-                labels[key] = value
+                label = self._volume_label(args[index])
+                if label is None:
+                    return self.STATUS_ERROR
+                labels[label[0]] = label[1]
+            elif arg.startswith("--label="):
+                label = self._volume_label(arg.split("=", 1)[1])
+                if label is None:
+                    return self.STATUS_ERROR
+                labels[label[0]] = label[1]
             elif arg.startswith("-"):
                 Msg().err("Error: unknown volume create option:", arg)
                 return self.STATUS_ERROR
@@ -2943,17 +4388,26 @@ class UdockerCLI(object):
             Msg().out(name)
         return status
 
-    def _volume_prune(self, force=False):
-        """Remove the named volumes that no container references"""
+    def _volume_prune(self, force=False, all_volumes=False):
+        """Remove unused volumes, anonymous ones unless --all
+
+        docker keeps the default to anonymous volumes (created by a run
+        without a name); named volumes are removed only with --all.
+        """
         unused = [name for name in self.localrepo.get_volumes_list()
-                  if not self.localrepo.get_volume_containers(name)]
+                  if not self.localrepo.get_volume_containers(name) and
+                  (all_volumes or
+                   self.localrepo.is_anonymous_volume(name))]
         if not unused:
             Msg().out("Total reclaimed space: 0B")
             return self.STATUS_OK
+        what = ("all local volumes" if all_volumes
+                else "anonymous local volumes")
         if not force:
             answer = extras._confirm(                        # pylint: disable=protected-access
-                "WARNING! This will remove all volumes not used by any "
-                "container. Are you sure you want to continue? [y/N] ")
+                "WARNING! This will remove %s not used by at least one "
+                "container. Are you sure you want to continue? [y/N] "
+                % what)
             if answer is None:
                 Msg().err("Error: prune requires -f when stdin is not a "
                           "terminal (use -f)")
@@ -2961,15 +4415,10 @@ class UdockerCLI(object):
             if not answer:
                 Msg().out("Aborted")
                 return self.STATUS_OK
-        Msg().out("Deleted Volumes:")
-        reclaimed = 0
-        for name in unused:
-            size = self.localrepo.get_volume_size(name)
-            if size and size > 0:
-                reclaimed += size * 1024 * 1024
-            Msg().out(name)
-            self.localrepo.del_volume(name)
+        (reclaimed, failures) = extras.prune_volumes(self.localrepo, unused)
         Msg().out("Total reclaimed space: %s" % extras.format_size(reclaimed))
+        if failures:
+            return self.STATUS_ERROR
         return self.STATUS_OK
 
     def do_compose(self, cmdp):
@@ -3046,9 +4495,13 @@ class UdockerCLI(object):
         if created_epoch is not None:
             created_at = time.strftime(
                 "%Y-%m-%d %H:%M:%S +0000 UTC", time.gmtime(created_epoch))
+        digest = self.localrepo.get_image_digest(imagerepo, tag)
+        if not isinstance(digest, str) or not digest:
+            digest = "<none>"
         return {
             "repository": imagerepo,
             "tag": tag,
+            "digest": digest,
             "image_id": short_id if no_trunc else short_id[:12],
             "full_id": short_id,
             "created": _relative_time(created) if created else "N/A",
@@ -3063,7 +4516,7 @@ class UdockerCLI(object):
             "Containers": "N/A",
             "CreatedAt": row.get("created_at", ""),
             "CreatedSince": row.get("created", ""),
-            "Digest": "<none>",
+            "Digest": row.get("digest", "<none>"),
             "ID": row.get("full_id", ""),
             "Repository": row.get("repository", ""),
             "SharedSize": "N/A",
@@ -3082,6 +4535,7 @@ class UdockerCLI(object):
         -p                         :print platform (udocker)
         -a, --all                  :accepted for compatibility
         --no-trunc                 :don't truncate the image id
+        --digests                  :Show digests
         --format=json              :print the image list as JSON
         """
         output_format = cmdp.get("--format=") or ""
@@ -3091,6 +4545,7 @@ class UdockerCLI(object):
         verbose = cmdp.get("-l")
         print_platform = cmdp.get("-p")
         no_trunc = bool(cmdp.get("--no-trunc"))
+        show_digests = bool(cmdp.get("--digests"))
         dummy = cmdp.get("-a")
         dummy = cmdp.get("--all")
         if cmdp.missing_options():               # syntax error
@@ -3154,13 +4609,24 @@ class UdockerCLI(object):
             for row in rows:
                 Msg().out(row["full_id"])
             return self.STATUS_OK
-        Msg().out("%-30s %-20s %-12s %-20s %s" %
-                  ("REPOSITORY", "TAG", "IMAGE ID", "CREATED", "SIZE"))
+        if show_digests:
+            Msg().out("%-30s %-20s %-71s %-12s %-20s %s" %
+                      ("REPOSITORY", "TAG", "DIGEST", "IMAGE ID",
+                       "CREATED", "SIZE"))
+        else:
+            Msg().out("%-30s %-20s %-12s %-20s %s" %
+                      ("REPOSITORY", "TAG", "IMAGE ID", "CREATED", "SIZE"))
         for row in rows:
-            Msg().out("%-30s %-20s %-12s %-20s %s" % (
-                row["repository"] or "<none>", row["tag"] or "<none>",
-                row["image_id"] or "<none>", row["created"],
-                extras.format_size(row["size"])))
+            if show_digests:
+                Msg().out("%-30s %-20s %-71s %-12s %-20s %s" % (
+                    row["repository"] or "<none>", row["tag"] or "<none>",
+                    row["digest"], row["image_id"] or "<none>",
+                    row["created"], extras.format_size(row["size"])))
+            else:
+                Msg().out("%-30s %-20s %-12s %-20s %s" % (
+                    row["repository"] or "<none>", row["tag"] or "<none>",
+                    row["image_id"] or "<none>", row["created"],
+                    extras.format_size(row["size"])))
         return self.STATUS_OK
 
     def do_ps(self, cmdp):
@@ -3213,6 +4679,7 @@ class UdockerCLI(object):
                 docker_status += " (%s)" % health_state
             containers.append({
                 "container_id": container_id,
+                "hex_id": container_hex_id(container_id),
                 "name": names,
                 "image": image,
                 "mode": ExecutionMode(self.localrepo,
@@ -3266,18 +4733,21 @@ class UdockerCLI(object):
                 output_format.strip() != "table":
             Msg().out(render_table(
                 output_format,
-                [self._ps_record(container) for container in selected]))
+                [self._ps_record(container, short=not no_trunc)
+                 for container in selected]))
             return self.STATUS_OK
 
         if output_format and output_format != "table":
             for container in selected:
-                Msg().out(render_template(output_format,
-                                          self._ps_record(container)))
+                Msg().out(render_template(
+                    output_format,
+                    self._ps_record(container, short=not no_trunc)))
             return self.STATUS_OK
 
         if quiet:
             for container in selected:
-                Msg().out(container["container_id"])
+                Msg().out(container_short_id(container["container_id"],
+                                             no_trunc))
             return self.STATUS_OK
 
         if print_mode or print_platform:
@@ -3301,7 +4771,8 @@ class UdockerCLI(object):
                    "%-12.100s %-18.100s %-20.100s")
             for container in selected:
                 line = [''] * 9
-                line[0] = container["container_id"]
+                line[0] = container_short_id(container["container_id"],
+                                             no_trunc)
                 line[1] = ('.', 'P')[container["protected"]]
                 line[2] = ('R', 'W', 'N', 'D')[container["writable"]]
                 line[3] = container["mode"] if print_mode else ""
@@ -3322,9 +4793,8 @@ class UdockerCLI(object):
             header = header + ("SIZE",)
         Msg().out(fmt % header)
         for container in selected:
-            container_id = container["container_id"]
-            if not no_trunc:
-                container_id = container_id[:12]
+            container_id = container_short_id(container["container_id"],
+                                              no_trunc)
             size = container["size"]
             if not size or size < 0:
                 size = 0
@@ -3342,7 +4812,8 @@ class UdockerCLI(object):
         rm: delete a container
         rm <container_id>
         -f, --force                 :force removal
-        -v, --volumes               :accepted (named volumes are kept)
+        -v, --volumes               :accepted (named and anonymous volumes
+                                    are kept; clean them with volume prune)
         --link                      :accepted for compatibility
         """
         force = cmdp.get("-f") or cmdp.get("--force")
@@ -3353,14 +4824,14 @@ class UdockerCLI(object):
         if cmdp.missing_options():               # syntax error
             return self.STATUS_ERROR
         if not container_id_list:
-            Msg().err("Error: must specify image:tag or repository/image:tag")
+            docker_usage_error("rm")
             return self.STATUS_ERROR
 
         exit_status = self.STATUS_OK
-        for container_id in cmdp.get("P*"):
-            container_id = self.localrepo.get_container_id(container_id)
+        for argument in cmdp.get("P*"):
+            container_id = self.localrepo.get_container_id(argument)
             if not container_id:
-                Msg().err("Error: invalid container id", container_id)
+                docker_daemon_error("No such container: " + str(argument))
                 exit_status = self.STATUS_ERROR
                 continue
 
@@ -3370,18 +4841,22 @@ class UdockerCLI(object):
                 continue
 
             container_dir = self.localrepo.cd_container(container_id)
+            supervisor.reconcile(container_dir)
             if supervisor.is_running(container_dir):
                 if not force:
                     Msg().err("Error: container is running, use -f to stop it")
                     exit_status = self.STATUS_ERROR
                     continue
-                self._stop_container(container_id, 10)
+                if self._stop_container(container_id, 10) != self.STATUS_OK:
+                    Msg().err("Error: cannot stop container:", argument)
+                    exit_status = self.STATUS_ERROR
+                    continue
 
-            Msg().out("Info: deleting container:",
-                      str(container_id), l=Msg.INF)
             if not self.localrepo.del_container(container_id, force):
                 Msg().err("Error: deleting container")
                 exit_status = self.STATUS_ERROR
+            else:
+                Msg().out(argument)
 
         return exit_status
 
@@ -3433,7 +4908,7 @@ class UdockerCLI(object):
         if cmdp.missing_options():               # syntax error
             return self.STATUS_ERROR
         if not imagespec_list:
-            Msg().err("Error: must specify an image:tag")
+            docker_usage_error("rmi")
             return self.STATUS_ERROR
         exit_status = self.STATUS_OK
         for imagespec in imagespec_list:
@@ -3445,6 +4920,11 @@ class UdockerCLI(object):
         """Remove one image tag, return the command status"""
         (imagerepo, tag) = self._check_imagespec(imagespec)
         if not imagerepo:
+            return self.STATUS_ERROR
+
+        if not self.localrepo.cd_imagerepo(imagerepo, tag):
+            docker_daemon_error("No such image: " +
+                                self._familiar_name(imagespec))
             return self.STATUS_ERROR
 
         if self.localrepo.isprotected_imagerepo(imagerepo, tag):
@@ -3481,7 +4961,8 @@ class UdockerCLI(object):
 
         container_id = self.localrepo.get_container_id(container_or_name)
         if not container_id:
-            Msg().err("Error: container not found:", container_or_name)
+            docker_daemon_error("No such container: " +
+                                str(container_or_name))
             return self.STATUS_ERROR
 
         (imagerepo, tag) = self._check_imagespec(imagespec)
@@ -3498,7 +4979,16 @@ class UdockerCLI(object):
             Msg().err("Error: committing container")
             return self.STATUS_ERROR
 
-        Msg().out("Info: image committed:", imagerepo + ":" + tag, l=Msg.INF)
+        image_id = builder.container_json.get("id") or ""
+        if not image_id and self.localrepo.cd_imagerepo(imagerepo, tag):
+            (image_json, dummy) = self.localrepo.get_image_attributes()
+            image_id = (image_json or {}).get("id") or ""
+        if not image_id:
+            Msg().err("Error: committing container")
+            return self.STATUS_ERROR
+        if image_id.startswith("sha256:"):
+            image_id = image_id[len("sha256:"):]
+        Msg().out("sha256:" + image_id)
         return self.STATUS_OK
 
     def do_history(self, cmdp):
@@ -3746,47 +5236,262 @@ class UdockerCLI(object):
 
     def do_manifest(self, cmdp):
         """
-        manifest: commands for image manifests
-        manifest [options] inspect <repo/image:tag>
-        --httpproxy=socks4://user:pass@host:port        :use http proxy
-        --httpproxy=socks5://user:pass@host:port        :use http proxy
-        --httpproxy=socks4://host:port                  :use http proxy
-        --httpproxy=socks5://host:port                  :use http proxy
-        --httpproxy=socks4a://user:pass@host:port       :use http proxy
-        --httpproxy=socks5h://user:pass@host:port       :use http proxy
-        --httpproxy=socks4a://host:port                 :use http proxy
-        --httpproxy=socks5h://host:port                 :use http proxy
-        --index=https://index.docker.io/v1              :docker index
-        --registry=https://registry-1.docker.io         :docker registry
-        --platform=os/arch                              :docker platform
+        manifest: create, inspect, annotate, push and remove manifest lists
+        manifest create [--amend] [--insecure] <list> <image> [<image> ...]
+        manifest inspect [--insecure] [--verbose] <list-or-image>
+        manifest annotate [--arch=] [--os=] [--os-version=] [--variant=] \
+[--os-features=] <list> <image>
+        manifest push [--purge] [--insecure] <list>
+        manifest rm <list>
 
+        Manifest lists are local state under <repo>/manifests/<repo>/<tag>/;
+        the digests of the listed images are fetched from the registry, so
+        the images must be pushed there before the list is created.
+        --insecure talks plain http or skips TLS verification.
         Examples:
-          manifest inspect quay.io/something/somewhere:latest
+          manifest create myrepo/tool:multi myrepo/tool:amd64 myrepo/tool:arm64
+          manifest annotate myrepo/tool:multi myrepo/tool:armv7 --arch=arm \
+--variant=v7
+          manifest push --purge myrepo/tool:multi
         """
+        cmdp.move_options_front({
+            "--registry": True, "--index": True, "--httpproxy": True,
+            "--platform": True, "--arch": True, "--os": True,
+            "--os-version": True, "--variant": True, "--os-features": True,
+            "--amend": False, "--insecure": False, "--purge": False,
+            "--verbose": False, "-p": False, "-v": False,
+        })
         index_url = cmdp.get("--index=")
         registry_url = cmdp.get("--registry=")
         http_proxy = cmdp.get("--httpproxy=")
         platform = cmdp.get("--platform=")
         platform = "" if platform is False else platform
+        cmdp.declare_options("--amend --insecure --purge -p -v --verbose "
+                             "--arch= --os= --os-version= --variant= "
+                             "--os-features=")
+        amend = bool(cmdp.get("--amend"))
+        insecure = bool(cmdp.get("--insecure")) or \
+            bool(Config.conf['http_insecure'])
+        purge = bool(cmdp.get("-p")) or bool(cmdp.get("--purge"))
+        cmdp.get("-v")
+        cmdp.get("--verbose")
+        annotations = {
+            "architecture": cmdp.get("--arch=") or "",
+            "os": cmdp.get("--os=") or "",
+            "os.version": cmdp.get("--os-version=") or "",
+            "variant": cmdp.get("--variant=") or "",
+            "os.features": self._manifest_features(cmdp),
+        }
         subcommand = cmdp.get("P1")
-
-        (imagerepo, tag) = self._check_imagespec(cmdp.get("P2"))
-        if (not imagerepo) or cmdp.missing_options() or subcommand != "inspect":
+        rest = [item for item in (cmdp.get("P+") or []) if item]
+        if cmdp.missing_options():
             return self.STATUS_ERROR
+        if insecure:
+            Config.conf['http_insecure'] = True
+        if subcommand == "inspect":
+            return self._manifest_inspect(rest, platform, registry_url,
+                                          index_url, http_proxy)
+        if subcommand == "create":
+            return self._manifest_create(rest, amend, registry_url,
+                                         index_url, http_proxy)
+        if subcommand == "annotate":
+            return self._manifest_annotate(rest, annotations, registry_url,
+                                           index_url, http_proxy)
+        if subcommand == "push":
+            return self._manifest_push(rest, purge, registry_url,
+                                       index_url, http_proxy)
+        if subcommand == "rm":
+            return self._manifest_rm(rest)
+        if not subcommand:
+            Msg().err("Error: manifest requires a subcommand:"
+                      " create, inspect, annotate, push or rm")
+        else:
+            Msg().err("Error: invalid manifest subcommand:", subcommand)
+        return self.STATUS_ERROR
 
+    @staticmethod
+    def _manifest_features(cmdp):
+        """Collect --os-features values written once or repeated"""
+        features = []
+        for value in cmdp.get("--os-features=", "CMD_OPT", True) or []:
+            for item in str(value).split(","):
+                item = item.strip()
+                if item and item not in features:
+                    features.append(item)
+        return features
+
+    def _manifest_registry(self, imagerepo, registry_url, index_url,
+                           http_proxy):
+        """Point the registry client at the registry of an image reference"""
         self._set_repository(registry_url, index_url, imagerepo, http_proxy)
-        v2_auth_token = self.keystore.get(self.dockerioapi.registry_url)
-        self.dockerioapi.set_v2_login_token(v2_auth_token)
-        (dummy, manifest_json) = \
-            self.dockerioapi.get_manifest(imagerepo, tag, platform)
+        token = self.keystore.get(self.dockerioapi.registry_url)
+        self.dockerioapi.set_v2_login_token(token)
 
+    def _manifest_descriptor(self, imagerepo, tag):
+        """Manifest list entry for one image, as the registry sees it"""
+        (digest, size, media_type, manifest) = \
+            self.dockerioapi.get_manifest_info(imagerepo, tag)
+        if not digest or not manifest:
+            return None
+        if manifest_lists.is_list(manifest):
+            Msg().err("Error: image is a manifest list, not a single image:",
+                      imagerepo + ":" + tag)
+            return None
+        try:
+            config_digest = manifest["config"]["digest"]
+        except (KeyError, TypeError, AttributeError):
+            config_digest = ""
+        config = {}
+        if config_digest:
+            config = self.dockerioapi.get_image_config(imagerepo,
+                                                       config_digest)
+        return manifest_lists.descriptor(
+            digest, size, media_type,
+            manifest_lists.platform_from_config(config))
+
+    def _manifest_inspect(self, rest, platform, registry_url, index_url,
+                          http_proxy):
+        """manifest inspect: print a local list or the registry manifest"""
+        if not rest:
+            Msg().err("Error: must specify a manifest list or image")
+            return self.STATUS_ERROR
+        (imagerepo, tag) = self._check_imagespec(rest[0])
+        if not imagerepo:
+            return self.STATUS_ERROR
+        manifest_json = manifest_lists.load(self.localrepo.topdir,
+                                            imagerepo, tag)
+        if manifest_json is None:
+            self._manifest_registry(imagerepo, registry_url, index_url,
+                                    http_proxy)
+            (dummy, manifest_json) = self.dockerioapi.get_manifest(
+                imagerepo, tag, platform)
+            if not manifest_json or (isinstance(manifest_json, dict) and
+                                     manifest_json.get("errors")):
+                Msg().err("Error: manifest not found:", rest[0])
+                return self.STATUS_ERROR
         try:
             Msg().out(json.dumps(manifest_json, sort_keys=True,
                                  indent=4, separators=(',', ': ')))
         except (IOError, OSError, AttributeError, ValueError, TypeError):
             Msg().out(manifest_json)
             return self.STATUS_ERROR
+        return self.STATUS_OK
 
+    def _manifest_create(self, rest, amend, registry_url, index_url,
+                         http_proxy):
+        """manifest create: build a local list out of pushed images"""
+        if len(rest) < 2:
+            Msg().err("Error: must specify a manifest list and at least"
+                      " one image")
+            return self.STATUS_ERROR
+        (list_repo, list_tag) = self._check_imagespec(rest[0])
+        if not list_repo:
+            return self.STATUS_ERROR
+        topdir = self.localrepo.topdir
+        existing = manifest_lists.load(topdir, list_repo, list_tag)
+        if existing is not None and not amend:
+            Msg().err("Error: manifest list already exists, use --amend:",
+                      rest[0])
+            return self.STATUS_ERROR
+        manifest_list = existing or manifest_lists.new_list()
+        added = 0
+        for spec in rest[1:]:
+            (imagerepo, tag) = self._check_imagespec(spec)
+            if not imagerepo:
+                return self.STATUS_ERROR
+            self._manifest_registry(imagerepo, registry_url, index_url,
+                                    http_proxy)
+            entry = self._manifest_descriptor(imagerepo, tag)
+            if entry is None:
+                return self.STATUS_ERROR
+            if manifest_lists.add_descriptor(manifest_list, entry):
+                added += 1
+            else:
+                Msg().out("Info: manifest already in the list:", spec,
+                          l=Msg.INF)
+        try:
+            manifest_lists.save(topdir, list_repo, list_tag, manifest_list)
+        except ValueError as error:
+            Msg().err("Error:", str(error))
+            return self.STATUS_ERROR
+        Msg().out("Info: manifest list %s with %d manifest(s)"
+                  % (rest[0], len(manifest_list["manifests"])), l=Msg.INF)
+        return self.STATUS_OK
+
+    def _manifest_annotate(self, rest, annotations, registry_url, index_url,
+                           http_proxy):
+        """manifest annotate: fix the platform of one listed manifest"""
+        if len(rest) < 2:
+            Msg().err("Error: must specify a manifest list and one manifest")
+            return self.STATUS_ERROR
+        if not any(annotations.values()):
+            Msg().err("Error: at least one annotation is required")
+            return self.STATUS_ERROR
+        (list_repo, list_tag) = self._check_imagespec(rest[0])
+        if not list_repo:
+            return self.STATUS_ERROR
+        topdir = self.localrepo.topdir
+        manifest_list = manifest_lists.load(topdir, list_repo, list_tag)
+        if manifest_list is None:
+            Msg().err("Error: no such manifest list:", rest[0])
+            return self.STATUS_ERROR
+        (imagerepo, tag) = self._check_imagespec(rest[1])
+        if not imagerepo:
+            return self.STATUS_ERROR
+        self._manifest_registry(imagerepo, registry_url, index_url,
+                                http_proxy)
+        (digest, dummy, dummy2, manifest) = \
+            self.dockerioapi.get_manifest_info(imagerepo, tag)
+        if not digest or not manifest:
+            return self.STATUS_ERROR
+        if not manifest_lists.annotate(manifest_list, digest, annotations):
+            Msg().err("Error: manifest not in the list:", rest[1])
+            return self.STATUS_ERROR
+        try:
+            manifest_lists.save(topdir, list_repo, list_tag, manifest_list)
+        except ValueError as error:
+            Msg().err("Error:", str(error))
+            return self.STATUS_ERROR
+        Msg().out("Info: manifest annotated:", rest[1], l=Msg.INF)
+        return self.STATUS_OK
+
+    def _manifest_push(self, rest, purge, registry_url, index_url,
+                       http_proxy):
+        """manifest push: upload a local list to the registry"""
+        if not rest:
+            Msg().err("Error: must specify a manifest list")
+            return self.STATUS_ERROR
+        (imagerepo, tag) = self._check_imagespec(rest[0])
+        if not imagerepo:
+            return self.STATUS_ERROR
+        topdir = self.localrepo.topdir
+        manifest_list = manifest_lists.load(topdir, imagerepo, tag)
+        if manifest_list is None:
+            Msg().err("Error: no such manifest list:", rest[0])
+            return self.STATUS_ERROR
+        self._manifest_registry(imagerepo, registry_url, index_url,
+                                http_proxy)
+        if not self.dockerioapi.push_manifest_list(imagerepo, tag,
+                                                   manifest_list):
+            Msg().err("Error: pushing manifest list:", rest[0])
+            return self.STATUS_ERROR
+        Msg().out("Info: manifest list pushed:", rest[0], l=Msg.INF)
+        if purge:
+            manifest_lists.remove(topdir, imagerepo, tag)
+        return self.STATUS_OK
+
+    def _manifest_rm(self, rest):
+        """manifest rm: delete a local manifest list"""
+        if not rest:
+            Msg().err("Error: must specify a manifest list")
+            return self.STATUS_ERROR
+        (imagerepo, tag) = self._check_imagespec(rest[0])
+        if not imagerepo:
+            return self.STATUS_ERROR
+        if not manifest_lists.remove(self.localrepo.topdir, imagerepo, tag):
+            Msg().err("Error: no such manifest list:", rest[0])
+            return self.STATUS_ERROR
+        Msg().out("Info: manifest list removed:", rest[0], l=Msg.INF)
         return self.STATUS_OK
 
     def _build_cleanup(self, container_ids):
@@ -3845,6 +5550,9 @@ class UdockerCLI(object):
         --platform=os/arch           :Pull the base image for this platform
         --force                      :Replace the image tag if it already exists
         --name=<container-name>      :Name given to the resulting build container
+        --cache-from=<image>         :Reuse layers from the build cache of an image (repeatable)
+        --no-cache                   :Do not use cached build layers
+        --iidfile=<file>             :Write the image ID to the file
 
         Multi-stage Dockerfiles are supported: FROM <image> AS <name>
         followed later by COPY --from=<name-or-index> <src> <dest>, and by
@@ -3865,7 +5573,8 @@ class UdockerCLI(object):
         name = cmdp.get("--name=")
         target = cmdp.get("--target=")
         iidfile = cmdp.get("--iidfile=")
-        cmdp.get("--no-cache")
+        no_cache = cmdp.get("--no-cache")
+        cache_from = cmdp.get("--cache-from=", "CMD_OPT", True) or []
         cmdp.get("--pull")
         cmdp.get("--progress=")
         cmdp.get("--label=", "CMD_OPT", True)
@@ -3923,6 +5632,22 @@ class UdockerCLI(object):
                 return self.STATUS_ERROR
             stages = stages[:cut + 1]
 
+        cache_entries = {}
+        for cache_ref in cache_from:
+            (cache_repo, cache_tag) = self._check_imagespec(cache_ref)
+            if not cache_repo:
+                return self.STATUS_ERROR
+            if not self.localrepo.cd_imagerepo(cache_repo, cache_tag):
+                Msg().err("Error: cache-from image not found:", cache_ref)
+                return self.STATUS_ERROR
+            (cache_json, dummy) = self.localrepo.get_image_attributes()
+            if not cache_json:
+                Msg().err("Error: cache-from image not found:", cache_ref)
+                return self.STATUS_ERROR
+            stored_cache = cache_json.get("build_cache") or {}
+            if isinstance(stored_cache, dict):
+                cache_entries.update(stored_cache)
+
         stage_containers = {}     # stage name/index (str) -> container id
         stage_roots = {}          # stage name/index (str) -> container ROOT
         all_container_ids = []
@@ -3945,8 +5670,16 @@ class UdockerCLI(object):
             all_container_ids.append(container_id)
             Msg().out("Info: build stage %d/%d, container: %s" %
                       (index + 1, len(stages), container_id), l=Msg.INF)
+            # only the final stage is committed, intermediate ones need no
+            # diff layers (their ROOT is only used by COPY --from)
             builder = ContainerBuilder(self.localrepo, container_id,
-                                       context_dir)
+                                       context_dir,
+                                       collect_layers=(index ==
+                                                       len(stages) - 1),
+                                       no_cache=no_cache,
+                                       cache_from=(cache_entries
+                                                   if index == len(stages) - 1
+                                                   else None))
             builder.set_build_args(build_args)
             builder.set_stage_roots(stage_roots)
             if not builder.run_instructions(stage["instructions"]):
@@ -3974,9 +5707,10 @@ class UdockerCLI(object):
                 return self.STATUS_ERROR
             Msg().out("Info: image built:", imagerepo + ":" + tag, l=Msg.INF)
             if iidfile:
+                image_id = builder.container_json.get("id") or ""
                 try:
                     with open(str(iidfile), "w") as handle:
-                        handle.write(container_id + "\n")
+                        handle.write("sha256:" + image_id)
                 except (IOError, OSError) as error:
                     Msg().err("Error: writing --iidfile:", str(error))
             if not name:
@@ -4116,10 +5850,14 @@ class UdockerCLI(object):
         config["Labels"] = merged_labels
         port_bindings = {}
         for mapping in state.get("ports") or []:
-            parts = str(mapping).split(":")
-            if len(parts) == 2:
-                port_bindings["%s/tcp" % parts[1]] = [
-                    {"HostIp": "0.0.0.0", "HostPort": parts[0]}]
+            parsed = parse_port_spec(mapping)
+            if not parsed:
+                continue
+            (address, host, container, proto) = parsed
+            port_bindings.setdefault("%s/%s" % (container, proto),
+                                     []).append({"HostIp": address or
+                                                 "0.0.0.0",
+                                                 "HostPort": host})
         mounts = self._container_mounts(self.localrepo, container_dir)
         binds = []
         if isinstance(container_dir, (str, bytes)):
@@ -4154,7 +5892,7 @@ class UdockerCLI(object):
         if health.get("Status"):
             docker_state["Health"] = health
         return {
-            "Id": container_id,
+            "Id": container_hex_id(container_id),
             "Created": created,
             "Path": argv[0] if argv else "",
             "Args": argv[1:] if argv else [],
@@ -4169,6 +5907,7 @@ class UdockerCLI(object):
             "HostConfig": {
                 "Binds": binds,
                 "NetworkMode": "host",
+                "DeviceRequests": self._recorded_gpus(container_dir),
                 "PortBindings": port_bindings,
                 "RestartPolicy": {"Name": "no", "MaximumRetryCount": 0},
                 "AutoRemove": False,
@@ -4200,10 +5939,14 @@ class UdockerCLI(object):
                 layer_name = layer_name[:-len(".layer")]
             layer_ids.append(layer_name)
         created = container_json.get("created") or ""
+        digest = self.localrepo.get_image_digest(imagerepo, tag)
+        repo_digests = []
+        if isinstance(digest, str) and digest:
+            repo_digests = ["%s@%s" % (imagerepo, digest)]
         return {
             "Id": self._image_id(),
             "RepoTags": ["%s:%s" % (imagerepo, tag)],
-            "RepoDigests": [],
+            "RepoDigests": repo_digests,
             "Parent": "",
             "Comment": container_json.get("comment") or "",
             "Created": created,
@@ -4253,15 +5996,16 @@ class UdockerCLI(object):
         if cmdp.missing_options():               # syntax error
             return self.STATUS_ERROR
         if not objects:
-            Msg().err("Error: inspect requires at least one name or id")
+            docker_usage_error("inspect")
             return self.STATUS_ERROR
         data = []
+        missing = []
         for name in objects:
             item = self._inspect_one(name, obj_type or "")
             if item is None:
-                Msg().err("Error: no such object:", name)
-                return self.STATUS_ERROR
-            data.append(item)
+                missing.append(name)
+            else:
+                data.append(item)
         if print_dir:
             for name in objects:
                 container_id = self.localrepo.get_container_id(name)
@@ -4276,10 +6020,16 @@ class UdockerCLI(object):
         if template:
             for item in data:
                 Msg().out(render_template(template, item))
+            if not data:
+                Msg().out("")
+        else:
+            Msg().out(json.dumps(data, sort_keys=True, indent=4,
+                                 separators=(',', ': ')))
+        if not missing:
             return self.STATUS_OK
-        Msg().out(json.dumps(data, sort_keys=True, indent=4,
-                             separators=(',', ': ')))
-        return self.STATUS_OK
+        for name in missing:
+            Msg().err("Error: No such object: " + str(name))
+        return self.STATUS_ERROR
 
     def do_verify(self, cmdp):
         """
@@ -4309,7 +6059,7 @@ class UdockerCLI(object):
         --execmode=<mode>       :select execution mode from below
         --force                 :force setup change
         --purge                 :clean mountpoints and files created by udocker
-        --fixperm               :attempt to fix file permissions
+        --fixperm               :fix permissions of the container files
         --nvidia                :add NVIDIA libraries and binaries
 
         <mode> is one of the following execution modes:
@@ -4352,8 +6102,6 @@ class UdockerCLI(object):
             MountPoint(self.localrepo, container_id).restore()
 
         if fixperm:
-            Unshare().namespace_exec(lambda: FileUtil(container_dir +
-                                                      "/ROOT").rchown())
             FileUtil(container_dir + "/ROOT").rchmod()
 
         nvidia_mode = NvidiaMode(self.localrepo, container_id)
@@ -4374,7 +6122,7 @@ class UdockerCLI(object):
 
     def do_install(self, cmdp):
         """
-        install: install udocker and its tools
+        install: download and install the udocker tools and libraries
         install [options]
         --force                    :force reinstall
         --purge                    :remove files (be careful)
@@ -4415,122 +6163,176 @@ class UdockerCLI(object):
 
     def do_version(self, cmdp):
         """
-        version: print docker-like client and engine versions
+        version: print docker client and server version information
         -f, --format=<template>   :render the information with a Go-template
         """
         template = cmdp.get("--format=") or cmdp.get("-f=")
+        short = bool(cmdp.get("-V", "GEN_OPT") or cmdp.get("-v", "GEN_OPT") or
+                     cmdp.get("--version", "GEN_OPT"))
         if cmdp.missing_options():               # syntax error
             return self.STATUS_ERROR
-        arch = HostInfo().arch() or "unknown"
-        client = {
-            "Version": __version__,
-            "ApiVersion": "1.44",
-            "GoVersion": "python %s" % sys.version.split()[0],
-            "Os": "linux",
-            "Arch": arch,
-            "Context": "default",
-            "Experimental": False,
-        }
-        server = {
-            "Version": __version__,
-            "ApiVersion": "1.44",
-            "MinAPIVersion": "1.24",
-            "Os": "linux",
-            "Arch": arch,
-            "Engine": {"Name": "udocker"},
-        }
-        data = {"Client": client, "Server": server}
-        if template in ("json",):
-            Msg().out(json.dumps(data, sort_keys=True, indent=4))
+        (client, server) = _version_model()
+        if short:
+            Msg().out("udocker version %s, build %s"
+                      % (client["Version"], client["GitCommit"]))
+            return self.STATUS_OK
+        if template == "json":
+            Msg().out(json.dumps({"Client": client, "Server": server},
+                                 separators=(",", ":")))
             return self.STATUS_OK
         if template:
-            Msg().out(render_template(template, data))
+            Msg().out(render_template(template,
+                                      {"Client": client, "Server": server}))
             return self.STATUS_OK
-        Msg().out("Client:")
-        Msg().out(" Version:           %s" % client["Version"])
-        Msg().out(" API version:       %s" % client["ApiVersion"])
-        Msg().out(" Go version:        %s" % client["GoVersion"])
-        Msg().out(" OS/Arch:           %s/%s" % (client["Os"], arch))
-        Msg().out(" Context:           default")
-        Msg().out("")
-        Msg().out("Server: udocker")
-        Msg().out(" Engine:")
-        Msg().out("  Version:          %s" % server["Version"])
-        Msg().out("  API version:      %s (minimum version %s)"
-                  % (server["ApiVersion"], server["MinAPIVersion"]))
-        Msg().out("  OS/Arch:          linux/%s" % arch)
+        for line in _version_lines(client, server):
+            Msg().out(line)
         return self.STATUS_OK
 
-    def do_info(self, cmdp):
-        """
-        info: print docker-like engine and host information
-        -f, --format=<template>   :render the information with a Go-template
-        """
-        template = cmdp.get("--format=") or cmdp.get("-f=")
-        if cmdp.missing_options():               # syntax error
-            return self.STATUS_ERROR
+    def _info_models(self):
+        """The docker info values: client fields and the rootless engine"""
+        (commit, built) = _build_info()
         hostinfo = HostInfo()
         containers = self.localrepo.get_containers_list(False)
         running = 0
+        paused = 0
         for item in containers:
             container_dir = self.localrepo.cd_container(item[0]) or ""
-            if self._container_status(container_dir) == "Running":
+            status = self._container_status(container_dir)
+            if status == "Paused":
+                paused += 1
+            elif status == "Running":
                 running += 1
-        data = {
-            "ID": "",
-            "Name": "udocker",
-            "ServerVersion": __version__,
-            "StorageDriver": "udocker",
-            "LoggingDriver": "udocker",
-            "CgroupDriver": "none",
-            "DockerRootDir": str(Config.conf['topdir']),
-            "OperatingSystem": hostinfo.osversion() or "Linux",
-            "OSType": "linux",
-            "Architecture": hostinfo.arch() or "unknown",
-            "KernelVersion": hostinfo.oskernel() or "",
-            "NCPU": os.cpu_count() or 0,
-            "MemTotal": extras.mem_total_bytes(),
+        topdir = str(Config.conf['topdir'])
+        arch = hostinfo.arch() or "unknown"
+        digest = hashlib.md5(("udocker:" + topdir).encode()).hexdigest()
+        engine_id = "%s-%s-%s-%s-%s" % (digest[:8], digest[8:12],
+                                        digest[12:16], digest[16:20],
+                                        digest[20:32])
+        client = {
+            "Version": __version__,
+            "GitCommit": commit,
+            "GoVersion": "python %s" % sys.version.split()[0],
+            "Os": "linux",
+            "Arch": arch,
+            "BuildTime": built,
+            "Context": "default",
+            "Debug": _debug_enabled(),
+            "Plugins": None,
+            "Warnings": None,
+        }
+        server = {
+            "ID": engine_id,
             "Containers": len(containers),
             "ContainersRunning": running,
-            "ContainersPaused": 0,
-            "ContainersStopped": len(containers) - running,
+            "ContainersPaused": paused,
+            "ContainersStopped": len(containers) - running - paused,
             "Images": len(self.localrepo.get_imagerepos()),
-            "Volumes": len(self.localrepo.get_volumes_list()),
-            "Registry": str(Config.conf['dockerio_registry_url']),
-            "UdockerTarball": str(Config.conf['tarball_release']),
+            "Driver": "udocker",
+            "DriverStatus": [["Repository", topdir]],
+            "Plugins": {"Volume": ["local"], "Network": ["host"],
+                        "Log": ["udocker"]},
+            "LoggingDriver": "udocker",
+            "CgroupDriver": "none",
+            "KernelVersion": hostinfo.oskernel() or "",
+            "OperatingSystem": _os_pretty_name(),
+            "OSType": "linux",
+            "Architecture": arch,
+            "NCPU": os.cpu_count() or 0,
+            "MemTotal": extras.mem_total_bytes(),
+            "DockerRootDir": topdir,
+            "HttpProxy": os.environ.get("HTTP_PROXY", ""),
+            "HttpsProxy": os.environ.get("HTTPS_PROXY", ""),
+            "NoProxy": os.environ.get("NO_PROXY", ""),
+            "Name": socket.gethostname(),
+            "ExperimentalBuild": False,
+            "ServerVersion": __version__,
+            "Swarm": {"LocalNodeState": "inactive",
+                      "ControlAvailable": False, "Error": "",
+                      "RemoteManagers": None, "Nodes": 0, "Managers": 0,
+                      "Cluster": None},
+            "LiveRestoreEnabled": False,
+            "SecurityOptions": [],
         }
-        if template in ("json",):
-            Msg().out(json.dumps(data, sort_keys=True, indent=4))
+        return (client, server)
+
+    def _print_info(self, client, server):
+        """The docker info text layout, one line per printed field"""
+        Msg().out("Client:")
+        Msg().out(" Version:   ", client["Version"])
+        Msg().out(" Context:   ", client["Context"])
+        Msg().out(" Debug Mode:", "true" if client["Debug"] else "false")
+        Msg().out("")
+        Msg().out("Server:")
+        Msg().out(" Containers:", server["Containers"])
+        Msg().out("  Running:", server["ContainersRunning"])
+        Msg().out("  Paused:", server["ContainersPaused"])
+        Msg().out("  Stopped:", server["ContainersStopped"])
+        Msg().out(" Images:", server["Images"])
+        for (label, key) in ((" Server Version:", "ServerVersion"),
+                             (" Storage Driver:", "Driver")):
+            value = server.get(key)
+            if value:
+                Msg().out(label, value)
+        for pair in server.get("DriverStatus") or []:
+            Msg().out("  %s: %s" % (pair[0], pair[1]))
+        for (label, key) in ((" Logging Driver:", "LoggingDriver"),
+                             (" Cgroup Driver:", "CgroupDriver")):
+            value = server.get(key)
+            if value:
+                Msg().out(label, value)
+        Msg().out(" Plugins:")
+        for (label, key) in (("  Volume:", "Volume"),
+                             ("  Network:", "Network"),
+                             ("  Log:", "Log")):
+            Msg().out(label, " ".join(server["Plugins"][key]))
+        Msg().out(" Swarm:", server["Swarm"]["LocalNodeState"])
+        for (label, key) in ((" Kernel Version:", "KernelVersion"),
+                             (" Operating System:", "OperatingSystem"),
+                             (" OSType:", "OSType"),
+                             (" Architecture:", "Architecture")):
+            value = server.get(key)
+            if value:
+                Msg().out(label, value)
+        Msg().out(" CPUs:", server["NCPU"])
+        Msg().out(" Total Memory:", extras.bytes_size(server["MemTotal"]))
+        for (label, key) in ((" Name:", "Name"),
+                             (" ID:", "ID"),
+                             (" Docker Root Dir:", "DockerRootDir")):
+            value = server.get(key)
+            if value:
+                Msg().out(label, value)
+        Msg().out(" Debug Mode:", "true" if client["Debug"] else "false")
+        for (label, key) in ((" HTTP Proxy:", "HttpProxy"),
+                             (" HTTPS Proxy:", "HttpsProxy"),
+                             (" No Proxy:", "NoProxy")):
+            value = server.get(key)
+            if value:
+                Msg().out(label, value)
+        Msg().out(" Experimental:", "true"
+                  if server["ExperimentalBuild"] else "false")
+        Msg().out(" Insecure Registries:")
+        Msg().out("  127.0.0.0/8")
+        Msg().out(" Live Restore Enabled:", "true"
+                  if server["LiveRestoreEnabled"] else "false")
+
+    def do_info(self, cmdp):
+        """
+        info: print docker client, engine and host information
+        -f, --format=<template>   :render the information with a Go-template
+        """
+        template = cmdp.get("--format=") or cmdp.get("-f=")
+        if cmdp.missing_options():               # syntax error
+            return self.STATUS_ERROR
+        (client, server) = self._info_models()
+        data = dict(server)
+        data["ClientInfo"] = client
+        if template == "json":
+            Msg().out(json.dumps(data, separators=(",", ":")))
             return self.STATUS_OK
         if template:
             Msg().out(render_template(template, data))
             return self.STATUS_OK
-        Msg().out("Client:")
-        Msg().out(" Version:           %s" % __version__)
-        Msg().out(" Context:           default")
-        Msg().out("")
-        Msg().out("Server: udocker")
-        Msg().out(" Engine:")
-        Msg().out("  Version:          %s" % data["ServerVersion"])
-        Msg().out("  Storage Driver:   %s" % data["StorageDriver"])
-        Msg().out("  Logging Driver:   %s" % data["LoggingDriver"])
-        Msg().out("  Cgroup Driver:    %s" % data["CgroupDriver"])
-        Msg().out("  Operating System: %s" % data["OperatingSystem"])
-        Msg().out("  OSType:           %s" % data["OSType"])
-        Msg().out("  Architecture:     %s" % data["Architecture"])
-        Msg().out("  Kernel Version:   %s" % data["KernelVersion"])
-        Msg().out("  CPUs:             %s" % data["NCPU"])
-        Msg().out("  Total Memory:     %s"
-                  % extras.format_size(data["MemTotal"]))
-        Msg().out("  Docker Root Dir:  %s" % data["DockerRootDir"])
-        Msg().out("  Udocker tarball:  %s" % data["UdockerTarball"])
-        Msg().out(" Containers:       %s" % data["Containers"])
-        Msg().out("  Running:          %s" % data["ContainersRunning"])
-        Msg().out("  Paused:           0")
-        Msg().out("  Stopped:          %s" % data["ContainersStopped"])
-        Msg().out(" Images:           %s" % data["Images"])
-        Msg().out(" Volumes:          %s" % data["Volumes"])
-        Msg().out(" Registry:         %s" % data["Registry"])
+        self._print_info(client, server)
         return self.STATUS_OK
 
     def _events_snapshot(self):
@@ -4684,14 +6486,6 @@ class UdockerCLI(object):
         except KeyboardInterrupt:
             return self.STATUS_OK
 
-    COMPLETION_COMMANDS = (
-        "search pull push create run ps images rmi tag history inspect "
-        "manifest verify build commit cp diff top stats port system image "
-        "prune compose volume network events pause unpause logs exec start "
-        "stop restart kill wait rm name rmname rename clone save load "
-        "import export setup install version showconf help completion "
-        "container image volume network system")
-
     def do_completion(self, cmdp):
         """
         completion: print a shell completion script
@@ -4700,231 +6494,352 @@ class UdockerCLI(object):
         shell = cmdp.get("P1")
         if cmdp.missing_options():
             return self.STATUS_ERROR
-        commands = " ".join(self.COMPLETION_COMMANDS.split())
-        groups = "container image volume network system compose"
         if shell == "bash":
             Msg().out(
                 "_udocker() {\n"
                 "    local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
-                "    if [ \"$COMP_CWORD\" -eq 1 ]; then\n"
-                "        COMPREPLY=( $(compgen -W \"%s\" -- \"$cur\") )\n"
-                "    else\n"
-                "        COMPREPLY=( $(compgen -W \"%s --help\" -- "
-                "\"$cur\") )\n"
+                "    local -a typed lines\n"
+                "    local out line last=\"\"\n"
+                "    typed=(\"${COMP_WORDS[@]:1:$((COMP_CWORD - 1))}\")\n"
+                "    out=\"$(\"${COMP_WORDS[0]}\" __complete \"--word=$cur\""
+                " \"${typed[@]}\" 2>/dev/null)\"\n"
+                "    while IFS= read -r line; do\n"
+                "        case \"$line\" in\n"
+                "            :[0-9]*) last=\"$line\" ;;\n"
+                "            \"\") ;;\n"
+                "            *) lines+=(\"$line\") ;;\n"
+                "        esac\n"
+                "    done <<< \"$out\"\n"
+                "    COMPREPLY=(\"${lines[@]}\")\n"
+                "    if [ \"$last\" = \":0\" ]; then\n"
+                "        compopt -o default 2>/dev/null\n"
                 "    fi\n"
                 "}\n"
-                "complete -F _udocker udocker\n" % (commands, groups))
+                "complete -F _udocker udocker\n")
             return self.STATUS_OK
         if shell == "zsh":
             Msg().out(
                 "#compdef udocker\n"
                 "_udocker() {\n"
-                "    local -a commands\n"
-                "    commands=(%s)\n"
-                "    _describe 'command' commands\n"
+                "    local cur=\"${words[CURRENT]}\"\n"
+                "    local -a typed out cands\n"
+                "    local reply\n"
+                "    typed=(\"${(@)words[2,CURRENT-1]}\")\n"
+                "    out=(\"${(@f)$(\"${words[1]}\" __complete"
+                " \"--word=$cur\" \"${(@)typed}\" 2>/dev/null)}\")\n"
+                "    (( ${#out} )) || return\n"
+                "    reply=\"${out[-1]}\"\n"
+                "    cands=(\"${(@)out[1,-2]}\")\n"
+                "    if [[ \"$reply\" == \":0\" ]]; then\n"
+                "        _files\n"
+                "    elif (( ${#cands} )); then\n"
+                "        compadd -a cands\n"
+                "    fi\n"
                 "}\n"
-                "compdef _udocker udocker\n" % commands)
+                "compdef _udocker udocker\n")
             return self.STATUS_OK
         if shell == "fish":
-            Msg().out("complete -c udocker -f -a \"%s\"" % commands)
+            Msg().out(
+                "function __udocker_complete\n"
+                "    set -l tokens (commandline -opc)\n"
+                "    set -l current (commandline -ct)\n"
+                "    $tokens[1] __complete \"--word=$current\" "
+                "$tokens[2..-1] 2>/dev/null | string match -rv '^:'\n"
+                "end\n"
+                "complete -c udocker -f -a '(__udocker_complete)'\n")
             return self.STATUS_OK
         Msg().err("Error: completion requires bash, zsh or fish")
         return self.STATUS_ERROR
 
+    @staticmethod
+    def _parse_cpuset(text):
+        """Parse the docker cpuset syntax: 0-3,5 -> {0, 1, 2, 3, 5}"""
+        cpus = set()
+        for part in str(text).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            (start, separator, end) = part.partition("-")
+            try:
+                first = int(start)
+                last = int(end) if separator else first
+            except ValueError:
+                raise ValueError("invalid cpuset: %s" % text)
+            if first < 0 or last < first or \
+                    last >= (os.cpu_count() or 1):
+                raise ValueError("invalid cpuset: %s" % text)
+            cpus.update(range(first, last + 1))
+        if not cpus:
+            raise ValueError("invalid cpuset: %s" % text)
+        return cpus
+
+    @staticmethod
+    def _update_changes(cmdp):
+        """Validate the docker update options, return (changes, error)"""
+        changes = {}
+        memory = cmdp.get("-m=") or cmdp.get("--memory=")
+        if memory:
+            try:
+                changes["memory"] = ulimits_util.parse_size(memory)
+            except ValueError as error:
+                return changes, "invalid --memory: %s" % error
+        swap = cmdp.get("--memory-swap=")
+        if swap not in (None, False, ""):
+            if str(swap).strip() != "-1":
+                return changes, (
+                    "invalid --memory-swap: %s: finite swap limits need"
+                    " cgroup delegation, only -1 (unlimited) is available"
+                    " rootless" % swap)
+            changes["memory_swap"] = -1
+        pids = cmdp.get("--pids-limit=")
+        if pids:
+            try:
+                count = int(pids)
+            except (TypeError, ValueError):
+                return changes, "invalid --pids-limit: %s" % pids
+            if count <= 0 and count != -1:
+                return changes, "invalid --pids-limit: %s" % pids
+            changes["pids"] = count
+        cpus = cmdp.get("--cpus=")
+        if cpus:
+            try:
+                value = float(cpus)
+            except (TypeError, ValueError):
+                return changes, "invalid --cpus: %s" % cpus
+            if value <= 0:
+                return changes, "invalid --cpus: %s" % cpus
+            changes["cpus"] = value
+        period = cmdp.get("--cpu-period=")
+        quota = cmdp.get("--cpu-quota=")
+        if quota:
+            try:
+                quota_us = int(quota)
+                period_us = int(period) if period else 100000
+            except (TypeError, ValueError):
+                return changes, "invalid --cpu-quota: %s" % quota
+            if period_us <= 0:
+                return changes, "invalid --cpu-period: %s" % period
+            if quota_us > 0:
+                if changes.get("cpus"):
+                    return changes, "conflicting --cpus and --cpu-quota"
+                changes["cpus"] = float(quota_us) / period_us
+        shares = cmdp.get("-c=") or cmdp.get("--cpu-shares=")
+        if shares:
+            try:
+                value = int(shares)
+            except (TypeError, ValueError):
+                return changes, "invalid --cpu-shares: %s" % shares
+            if value < 0 or value > 262144:
+                return changes, "invalid --cpu-shares: %s" % shares
+            changes["cpu_shares"] = value
+        cpuset = cmdp.get("--cpuset-cpus=")
+        if cpuset:
+            try:
+                UdockerCLI._parse_cpuset(cpuset)
+            except ValueError as error:
+                return changes, str(error)
+            changes["cpuset"] = str(cpuset).strip()
+        restart = cmdp.get("--restart=")
+        if restart:
+            if not UdockerCLI._valid_restart_policy(restart):
+                return changes, "invalid --restart policy: %s" % restart
+            changes["restart"] = str(restart).strip().lower()
+        return changes, ""
+
+    @staticmethod
+    def _prlimit_tree(tree, name, value, flag):
+        """Lower one soft rlimit on every process of the container tree"""
+        for pid in tree:
+            try:
+                (dummy, hard) = ulimits_util.prlimit(pid, name)
+                if value > hard:
+                    return ["%s above the hard limit of the running"
+                            " container; run it again with the new value"
+                            % flag]
+                ulimits_util.prlimit(pid, name, soft=value)
+            except (ValueError, OSError) as error:
+                return ["%s: %s" % (flag, error)]
+        return []
+
+    @staticmethod
+    def _prlimit_pids(tree, value):
+        """Lower the process budget of the whole container tree"""
+        offset = 0
+        for pid in tree:
+            try:
+                offset += len(os.listdir("/proc/%d/task" % pid))
+            except OSError:
+                pass
+        for pid in tree:
+            try:
+                (dummy, hard) = ulimits_util.prlimit(pid, "nproc")
+                soft = hard if value == -1 else value + offset
+                if soft > hard:
+                    return ["--pids-limit above the hard limit of the"
+                            " running container; run it again with the new"
+                            " value"]
+                ulimits_util.prlimit(pid, "nproc", soft=soft)
+            except (ValueError, OSError) as error:
+                return ["--pids-limit: %s" % error]
+        return []
+
+    @staticmethod
+    def _nice_tree(tree, shares):
+        """Apply a CPU weight change as a niceness change"""
+        value = int(shares) or 1024
+        ratio = min(value, 1024) / 1024.0
+        nice = int(round(19 * (1.0 - ratio)))
+        for pid in tree:
+            try:
+                os.setpriority(os.PRIO_PROCESS, pid, nice)
+            except OSError:
+                return ["--cpu-shares: raising the running priority needs"
+                        " root; run the container again with the new value"]
+        return []
+
+    @staticmethod
+    def _cpuset_live(tree, cpuset):
+        """Restrict the CPUs of the running container tree"""
+        try:
+            cpus = UdockerCLI._parse_cpuset(cpuset)
+        except ValueError as error:
+            return [str(error)]
+        setter = getattr(os, "sched_setaffinity", None)
+        if setter is None:
+            return ["--cpuset-cpus: not supported on this system"]
+        for pid in tree:
+            try:
+                setter(pid, cpus)
+            except OSError as error:
+                return ["--cpuset-cpus: %s" % error]
+        return []
+
+    @staticmethod
+    def _cpus_live(container_dir, value):
+        """Replace the quota of a running CPU limiter"""
+        path = os.path.join(container_dir, cpulimit.QUOTA_NAME)
+        if not os.path.exists(path):
+            return ["--cpus: the container was started without a CPU limit;"
+                    " it applies on the next start"]
+        try:
+            with open(path, "w") as filep:
+                filep.write(str(value))
+        except (IOError, OSError) as error:
+            return ["--cpus: %s" % error]
+        return []
+
+    def _apply_updates_live(self, container_id, container_dir, changes):
+        """Apply changes to the running container.
+
+        Returns (errors, notes, applied): errors stopped a change from being
+        applied and it must not be saved (a monitor restart could not apply
+        it either), notes are informational, applied is the set of keys that
+        are safe to persist.
+        """
+        applied = set(changes)
+        if not supervisor.is_running(container_dir):
+            return ([], [], applied)
+        state = supervisor.read_state(container_dir)
+        try:
+            pid = int(state.get("pid") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        if pid <= 0:
+            return ([], [], applied)
+        if self._is_runc_mode(container_id):
+            return ([], ["Rn resource limits are part of the OCI spec and"
+                         " apply on the next start"], applied)
+        tree = extras.proc_tree(extras.scan_procs(), pid)
+        errors = []
+        notes = []
+        attempts = (
+            ("memory", self._prlimit_tree(tree, "as", changes["memory"],
+                                          "--memory")
+             if "memory" in changes else []),
+            ("pids", self._prlimit_pids(tree, changes["pids"])
+             if "pids" in changes else []),
+            ("cpu_shares", self._nice_tree(tree, changes["cpu_shares"])
+             if "cpu_shares" in changes else []),
+            ("cpuset", self._cpuset_live(tree, changes["cpuset"])
+             if "cpuset" in changes else []),
+        )
+        for (key, problems) in attempts:
+            if problems:
+                applied.discard(key)
+                errors += problems
+        if "cpus" in changes:
+            cpus_errors = self._cpus_live(container_dir, changes["cpus"])
+            if cpus_errors and "without a CPU limit" in cpus_errors[0]:
+                notes += ["--cpus starts limiting on the next start"]
+            elif cpus_errors:
+                applied.discard("cpus")
+                errors += cpus_errors
+        return (errors, notes, applied)
+
     def do_update(self, cmdp):
         """
-        update: change container resource limits
-        Not available without root: cgroup delegation is absent.
+        update: update configuration of one or more containers
+        update [options] <container-id-or-name> [<container-id-or-name>]
+        -m, --memory=<size>         :Memory limit
+        --memory-swap=-1            :Swap limit equal to memory plus swap: -1 enables unlimited swap
+        --pids-limit=<n>            :Tune container pids limit (-1 unlimited)
+        --cpus=<n>                  :Number of CPUs
+        --cpu-period=<us>           :CPU CFS period used with --cpu-quota
+        --cpu-quota=<us>            :CPU bandwidth quota between periods
+        --cpuset-cpus=<1,2,3-4>    :CPUs in which to allow execution
+        -c, --cpu-shares=<n>        :CPU shares (relative weight)
+        --restart=<policy>          :Restart policy when the container exits
         """
-        cmdp.consume_all()
-        cmdp.get("P1")
-        Msg().err("Error: update requires cgroup delegation and is not"
-                  " available without root/daemon")
-        return self.STATUS_ERROR
+        cmdp.move_options_front({
+            "-m": True, "--memory": True, "--memory-swap": True,
+            "--pids-limit": True,
+            "--cpus": True, "--cpuset-cpus": True, "-c": True,
+            "--cpu-shares": True, "--restart": True,
+            "--cpu-period": True, "--cpu-quota": True,
+        })
+        changes, error = self._update_changes(cmdp)
+        names = cmdp.get("P*")
+        if cmdp.missing_options():               # syntax error
+            return self.STATUS_ERROR
+        if not names:
+            Msg().err("Error: must specify at least one container")
+            return self.STATUS_ERROR
+        if error:
+            Msg().err("Error:", error)
+            return self.STATUS_ERROR
+        if not changes:
+            Msg().err("Error: no resource option given")
+            return self.STATUS_ERROR
+        status = self.STATUS_OK
+        for name in names:
+            container_id = self._resolve_container(name, "update")
+            if not container_id:
+                status = self.STATUS_ERROR
+                continue
+            container_dir = self.localrepo.cd_container(container_id)
+            if not container_dir:
+                Msg().err("Error: container not found:", name)
+                status = self.STATUS_ERROR
+                continue
+            (errors, notes, applied) = self._apply_updates_live(
+                container_id, container_dir, changes)
+            saved = {key: changes[key] for key in changes if key in applied}
+            if saved:
+                supervisor.write_update(container_dir, saved)
+            for note in notes:
+                Msg().out("Warning:", note, l=Msg.WAR)
+            for problem in errors:
+                Msg().err("Error:", problem)
+            if errors:
+                status = self.STATUS_ERROR
+                continue
+            Msg().out(name)
+        return status
 
     def do_help(self, cmdp):
         """
         Print help information
         """
         cmdp.get("help", "CMD")
-        Msg().out(
-            """
-Syntax:
-  udocker  [general_options] <command>  [command_options]  <command_args>
-
-  udocker [-h|--help|help]        :Display this help and exits
-  udocker [-V|--version|version]  :Display udocker and tarball version and exits
-
-General options common to all commands must appear before the command:
-  -D, --debug                   :Debug
-  -q, --quiet                   :Less verbosity
-  --insecure                    :Allow insecure non authenticated https
-  --repo=<directory>            :Use repository at directory
-  --allow-root                  :Allow execution by root NOT recommended
-  --config=<conf_file>          :Use configuration <conf_file>
-
-Commands:
-  --help [command]              :Command specific help
-  showconf                      :Print all configuration options
-  version                       :Print docker-like client and engine versions
-  info                          :Print docker-like engine and host information
-
-Docker-style command groups are accepted and translated:
-  container ls|run|rm|...       :same as ps, run, rm, ...
-  image ls|inspect|rm|...       :same as images, inspect, rmi, ...
-  system df|prune               :same as system df|prune
-
-  search <repo/expression>      :Search dockerhub for container images
-  pull <repo/image:tag>         :Pull container image from dockerhub
-  push <repo/image:tag>         :Upload image to a docker registry
-  create <repo/image:tag>       :Create container from a pulled image
-  run <container_id|name>       :Execute created container
-  run <repo/image:tag>          :Pull, create and execute container
-  run -d <container>            :Execute container in background (all modes)
-  start <container>             :Start a container created with run -d
-  stop <container>              :Stop a running container
-  restart <container>           :Stop and start a container
-  events [--since=] [--until=]:Stream container events as JSON
-  completion bash|zsh|fish     :Print a shell completion script
-  update <container>            :not available without root (cgroups)
-  pause <container>             :Pause all processes of a container
-  unpause <container>           :Resume a paused container
-  kill -s <signal> <container>  :Send a signal to a running container
-  exec <container> <command>    :Execute a command in a running container
-  logs [-f] <container>         :Show the log of a container
-  wait <container>              :Wait for a container and print its exit code
-  top <container> [ps args]     :Show the running processes of a container
-  stats [container ...]         :Show CPU memory and pids of containers
-  diff <container>              :Show filesystem changes of a container
-  port <container> [port]       :Show published ports of a container
-  build -t <repo/image:tag> <path> :Build image from a Dockerfile
-  commit <container> <repo/image:tag> :Create an image from a container
-  compose [-f=<file>] up|down|ps|logs|config :Run a compose project
-
-  images -l                     :List container images
-  history <repo/image:tag>      :List the layers of an image
-  ps -m -s                      :List created containers
-  system df                     :Show disk usage of images and containers
-  system prune [-f]             :Remove stopped containers and unused images
-  image prune [-f]              :Remove images not used by containers
-  network ls                    :List available networks (host, none)
-  network inspect <name>        :Print network metadata as JSON
-  volume create [<name>]        :Create a named volume
-  volume ls                     :List named volumes
-  volume inspect <name>         :Print volume metadata as JSON
-  volume rm [-f] <name>         :Remove named volumes
-  volume prune [-f]             :Remove volumes not used by containers
-  cp <container>:<path> <host-path> :Copy files from container to host
-  cp <host-path> <container>:<path> :Copy files from host to container
-  name <container_id> <name>    :Give name to container
-  rmname <name>                 :Delete name from container
-  rename <name> <new_name>      :Change container name
-  clone <container_id>          :Duplicate container
-  rm  <container-id|name>       :Delete container
-  rmi <repo/image:tag>          :Delete image
-  tag <repo/image:tag> <repo2/image2:tag2> :Tag image
-
-  import <tar> <repo/image:tag> :Import tar file (exported by docker)
-  import - <repo/image:tag>     :Import from stdin (exported by docker)
-  export -o <tar> <container>   :Export container directory tree to file
-  export - <container>          :Export container directory tree to stdin
-  load -i <exported-image>      :Load image from file (saved by docker)
-  load                          :Load image from stdin (saved by docker)
-  save -o <imagefile> <repo/image:tag>  :Save image with layers to file
-
-  inspect -p <repo/image:tag>   :Print image or container metadata
-  verify <repo/image:tag>       :Verify a pulled image
-  manifest inspect <repo/image:tag> :Print manifest metadata
-
-  udocker manifest inspect centos/centos8
-  udocker pull --platform=linux/arm64 centos/centos8
-  udocker tag centos/centos8  mycentos/centos8:arm64
-
-  protect <repo/image:tag>      :Protect repository
-  unprotect <repo/image:tag>    :Unprotect repository
-  protect <container>           :Protect container
-  unprotect <container>         :Unprotect container
-
-  mkrepo <top-repo-dir>         :Create another repository in location
-  setup --execmode=<mode>       :Change container execution mode
-  setup --nvidia                :Setup container to use nvidia GPU
-  setup --purge                 :clean mountpoints and files created by udocker
-  setup --fixperm               :attempt to fix file permissions
-
-  login                         :Login into docker repository
-  logout                        :Logout from docker repository
-
-Examples:
-  udocker search expression
-  udocker search quay.io/expression
-  udocker search --list-tags myimage
-  udocker pull myimage:mytag
-  udocker images
-  udocker create --name=mycontainer  myimage:mytag
-  udocker ps -m -s
-  udocker top mycontainer ps aux
-  udocker stats mycontainer
-  udocker diff mycontainer
-  udocker port mycontainer 80/tcp
-  udocker system df
-  udocker compose up -d
-  udocker inspect mycontainer
-  udocker inspect -p mycontainer
-
-  udocker manifest inspect centos/centos8
-  udocker pull --platform=linux/arm64 centos/centos8
-  udocker tag centos/centos8  mycentos/centos8:arm64
-
-  udocker build -t myrepo/myimage:latest .
-  udocker build -f Dockerfile.alt -t myrepo/myimage:latest .
-  udocker commit -m "installed packages" mycontainer myrepo/myimage:latest
-  udocker history myrepo/myimage:latest
-  udocker cp mycontainer:/etc/os-release /tmp/
-  udocker cp /tmp/script.sh mycontainer:/tmp/
-  udocker push myrepo/myimage:latest
-
-  udocker run  mycontainer  cat /etc/redhat-release
-  udocker run --hostauth --hostenv --bindhome  mycontainer
-  udocker run --user=root  mycontainer  yum install firefox
-  udocker run --hostauth --hostenv --bindhome mycontainer  firefox
-  udocker run --entrypoint="" mycontainer  /bin/bash -i
-  udocker run --entrypoint="/bin/bash" mycontainer -i
-
-  udocker clone --name=anotherc mycontainer
-  udocker rm anotherc
-
-  udocker mkrepo /data/myrepo
-  udocker --repo=/data/myrepo load -i docker-saved-repo.tar
-  udocker --repo=/data/myrepo images
-  udocker --repo=/data/myrepo run --user=$USER  myimage:mytag
-
-  udocker export -o myimage.tar mycontainer
-  udocker import myimage.tar mynewimage
-  udocker create --name=mynewc mynewimage
-  udocker export --clone -o mycontainer.tar mycontainer
-  udocker import --clone mycontainer.tar
-
-Notes:
- * by default the binaries, images and containers are placed in
-      $HOME/.udocker
- * by default the following host directories are mounted in the
-   container:
-      /dev /proc /sys /etc/resolv.conf /etc/host.conf /etc/hostname
- * to prevent the mount of the above directories use:
-      run  --nosysdirs  <container>
- * additional host directories to be mounted are specified with:
-      run --volume=/data:/mnt --volume=/etc/hosts  <container>
-      run --nosysdirs --volume=/dev --volume=/proc  <container>
- * udocker provides several execution modes that offer different
-   approaches and technologies to execute containers, they
-   can be selected using the setup command. See the setup help.
-      udocker setup --execmode=F3 fedx
-      udocker setup --execmode=R1 fedx
-      udocker setup --execmode=S1 fedx
-      udocker setup --help
- * udocker facilitates the usage of nvidia drivers within containers
-      udocker setup --nvidia fedx
-
-See: https://github.com/indigo-dc/udocker/blob/master/SUMMARY.md
-            """)
+        Msg().out(help_page.top(PROGRAM_NAME))
         return self.STATUS_OK

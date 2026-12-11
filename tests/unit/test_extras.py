@@ -10,6 +10,7 @@ import os
 import shutil
 import tarfile
 import tempfile
+import time
 from contextlib import redirect_stdout, redirect_stderr
 from unittest import TestCase, main
 from unittest.mock import Mock, patch
@@ -97,6 +98,16 @@ class ExtrasTestCase(TestCase):
         self.assertEqual(extras.format_size(1024 * 1024), "1.00MB")
         self.assertEqual(extras.format_size(1024 ** 3), "1.00GB")
         self.assertEqual(extras.format_size(None), "0B")
+
+    def test_01a_bytes_size(self):
+        """Test01a docker go-units BytesSize: binary units, 4 significant digits"""
+        self.assertEqual(extras.bytes_size(0), "0B")
+        self.assertEqual(extras.bytes_size(512), "512B")
+        self.assertEqual(extras.bytes_size(1024), "1KiB")
+        self.assertEqual(extras.bytes_size(1536), "1.5KiB")
+        self.assertEqual(extras.bytes_size(1024 ** 3), "1GiB")
+        self.assertEqual(extras.bytes_size(8012423168), "7.462GiB")
+        self.assertEqual(extras.bytes_size(None), "0B")
 
     def test_02_format_seconds(self):
         """Test02 ps style cpu time"""
@@ -334,21 +345,25 @@ class ExtrasTestCase(TestCase):
 
     def test_14_parse_ports(self):
         """Test14 port spec parsing"""
-        self.assertEqual(extras.parse_port("8080:80"), ("8080", "80", "tcp"))
+        self.assertEqual(extras.parse_port("8080:80"),
+                         ("", "8080", "80", "tcp"))
         self.assertEqual(extras.parse_port("8080:80/tcp"),
-                         ("8080", "80", "tcp"))
+                         ("", "8080", "80", "tcp"))
         self.assertEqual(extras.parse_port("127.0.0.1:8080:80/tcp"),
-                         ("8080", "80", "tcp"))
+                         ("127.0.0.1", "8080", "80", "tcp"))
         self.assertEqual(extras.parse_port("127.0.0.1:8080:80/udp"),
-                         ("8080", "80", "udp"))
+                         ("127.0.0.1", "8080", "80", "udp"))
         self.assertIsNone(extras.parse_port("abc"))
         self.assertIsNone(extras.parse_port("8080:70000"))
+        self.assertEqual(extras.parse_port("[::1]:8080:80"),
+                         ("::1", "8080", "80", "tcp"))
+        self.assertIsNone(extras.parse_port("8000-8010:8000-8010"))
         ports, publish_all = extras.ports_from_argv(
-            ["run", "-p", "8081:80", "--publish=9091:91", "-p=7070:70/tcp",
-             "cid"])
-        self.assertEqual(ports, [("8081", "80", "tcp"),
-                                 ("9091", "91", "tcp"),
-                                 ("7070", "70", "tcp")])
+            ["run", "-p", "8081:80", "--publish=127.0.0.1:9091:91",
+             "-p=7070:70/tcp", "cid"])
+        self.assertEqual(ports, [("", "8081", "80", "tcp"),
+                                 ("127.0.0.1", "9091", "91", "tcp"),
+                                 ("", "7070", "70", "tcp")])
         self.assertFalse(publish_all)
         (dummy, publish_all) = extras.ports_from_argv(["run", "-P", "cid"])
         self.assertTrue(publish_all)
@@ -361,15 +376,16 @@ class ExtrasTestCase(TestCase):
         status, out, dummy = self._capture(extras.print_ports, container_dir)
         self.assertEqual(status, 0)
         self.assertEqual(out.splitlines(),
-                         ["80/tcp -> 8080", "90/tcp -> 9090"])
+                         ["80/tcp -> 0.0.0.0:8080",
+                          "90/tcp -> 127.0.0.1:9090"])
         status, out, dummy = self._capture(extras.print_ports,
                                           container_dir, "80/tcp")
         self.assertEqual(status, 0)
-        self.assertEqual(out.strip(), "8080")
+        self.assertEqual(out.strip(), "0.0.0.0:8080")
         status, dummy, err = self._capture(extras.print_ports,
-                                          container_dir, "81")
+                                          container_dir, "81", "p1")
         self.assertEqual(status, 1)
-        self.assertIn("no published port", err)
+        self.assertIn("no public port '81' published for p1", err)
 
         fallback = self._container(
             "p2", {"status": "exited"},
@@ -377,20 +393,36 @@ class ExtrasTestCase(TestCase):
         status, out, dummy = self._capture(extras.print_ports, fallback)
         self.assertEqual(status, 0)
         self.assertEqual(out.splitlines(),
-                         ["80/tcp -> 8081", "91/tcp -> 9091"])
+                         ["80/tcp -> 0.0.0.0:8081",
+                          "91/tcp -> 0.0.0.0:9091"])
 
         priority = self._container(
             "p3", {"status": "exited", "ports": ["7070:70"]},
             {"argv": ["run", "-p", "9999:99", "cid"]})
         status, out, dummy = self._capture(extras.print_ports, priority)
-        self.assertEqual(out.splitlines(), ["70/tcp -> 7070"])
+        self.assertEqual(out.splitlines(), ["70/tcp -> 0.0.0.0:7070"])
 
         publish_all = self._container(
             "p4", {"status": "exited"}, {"argv": ["run", "-P", "cid"]})
         status, out, dummy = self._capture(extras.print_ports, publish_all)
+        self.assertEqual(status, 0)
+        self.assertEqual(out, "")
+        self.assertIn("Notice", dummy)
+
+    def test_15b_print_ports_ipv6(self):
+        """Test15b port output brackets an IPv6 host address like docker"""
+        ipv6 = self._container(
+            "p5", {"status": "exited", "ports": ["[::1]:8080:80"]})
+        status, out, dummy = self._capture(extras.print_ports, ipv6)
+        self.assertEqual(status, 0)
+        self.assertEqual(out.splitlines(), ["80/tcp -> [::1]:8080"])
+        status, out, dummy = self._capture(extras.print_ports, ipv6, "80")
+        self.assertEqual(status, 0)
+        self.assertEqual(out.strip(), "[::1]:8080")
+        status, dummy, err = self._capture(
+            extras.print_ports, ipv6, "81", "p5")
         self.assertEqual(status, 1)
-        self.assertIn("Notice", out)
-        self.assertIn("no published ports", dummy)
+        self.assertIn("no public port '81' published for p5", err)
 
     # --------------------------------------------------------------- df
 
@@ -512,7 +544,7 @@ class ExtrasTestCase(TestCase):
             lambda name, tag: (name, tag) == ("prot", "v1")
         localrepo.del_imagerepo.return_value = True
         status, out, dummy = self._capture(
-            extras.system_prune, localrepo, "images", True)
+            extras.system_prune, localrepo, "images", True, all_images=True)
         self.assertEqual(status, 0)
         localrepo.del_imagerepo.assert_called_once_with(
             "unused", "v1", force=True)
@@ -541,7 +573,7 @@ class ExtrasTestCase(TestCase):
         with patch("udocker.extras.supervisor.is_running",
                    return_value=False):
             status, out, dummy = self._capture(
-                extras.system_prune, localrepo, "all", True)
+                extras.system_prune, localrepo, "all", True, all_images=True)
         self.assertEqual(status, 0)
         self.assertTrue(localrepo.del_container.called)
         localrepo.del_imagerepo.assert_called_once_with(
@@ -549,6 +581,91 @@ class ExtrasTestCase(TestCase):
         self.assertIn("Deleted Containers:", out)
         self.assertIn("Deleted Images:", out)
         self.assertIn("Total reclaimed space: 1.00MB", out)
+
+    def test_19a_image_prune_dangling_default(self):
+        """Test19a image prune without -a keeps tagged images"""
+        localrepo = Mock()
+        localrepo.get_imagerepos.return_value = [("unused", "v1")]
+        localrepo.get_containers_list.return_value = []
+        status, out, dummy = self._capture(
+            extras.system_prune, localrepo, "images", True)
+        self.assertEqual(status, 0)
+        self.assertFalse(localrepo.del_imagerepo.called)
+        self.assertIn("Total reclaimed space: 0B", out)
+
+    def test_21_prune_container_filters(self):
+        """Test21 container prune honours until and label filters"""
+        old_dir = self._container("old")
+        new_dir = self._container("new")
+        for path in (old_dir, new_dir):
+            with open(os.path.join(path, "container.json"), "w") as filep:
+                json.dump({}, filep)
+            with open(os.path.join(path, "labels.json"), "w") as filep:
+                json.dump({"team": "gpu"}, filep)
+        os.utime(os.path.join(old_dir, "container.json"), (1000, 1000))
+        os.utime(os.path.join(new_dir, "container.json"),
+                 (time.time(), time.time()))
+        localrepo = Mock()
+        localrepo.get_containers_list.return_value = [
+            ("old", "img:latest", []), ("new", "img:latest", [])]
+        localrepo.cd_container.side_effect = lambda cid: os.path.join(
+            self.base, "containers", cid)
+        localrepo.isprotected_container.return_value = False
+        localrepo.get_size.return_value = 1
+        localrepo.del_container.return_value = True
+        with patch("udocker.extras.supervisor.is_running",
+                   return_value=False):
+            status, out, dummy = self._capture(
+                extras.system_prune, localrepo, "containers", True,
+                until=time.time() - 3600, labels=[("team", "gpu")])
+        self.assertEqual(status, 0)
+        localrepo.del_container.assert_called_once_with("old")
+        self.assertIn("old", out)
+
+    def test_22_prune_image_filters(self):
+        """Test22 image prune honours label and until filters"""
+        localrepo = Mock()
+        localrepo.get_imagerepos.return_value = [
+            ("keep", "v1"), ("gone", "v1")]
+        localrepo.get_containers_list.return_value = []
+        keep_dir = os.path.join(self.base, "keep")
+        gone_dir = os.path.join(self.base, "gone")
+        for path in (keep_dir, gone_dir):
+            os.makedirs(path)
+        localrepo.cd_imagerepo.side_effect = lambda name, tag: {
+            "keep": keep_dir, "gone": gone_dir}[name]
+        localrepo.isprotected_imagerepo.return_value = False
+        localrepo.get_image_attributes.return_value = (
+            {"config": {"Labels": {"team": "gpu"}}}, [])
+        localrepo.get_layers.return_value = []
+        localrepo.del_imagerepo.return_value = True
+        os.utime(gone_dir, (1000, 1000))
+        os.utime(keep_dir, (time.time(), time.time()))
+        status, out, dummy = self._capture(
+            extras.system_prune, localrepo, "images", True, all_images=True,
+            until=time.time() - 3600, labels=[("team", "gpu")])
+        self.assertEqual(status, 0)
+        localrepo.del_imagerepo.assert_called_once_with(
+            "gone", "v1", force=True)
+
+    def test_23_prune_volumes(self):
+        """Test23 system prune --volumes removes unused named volumes"""
+        localrepo = Mock()
+        localrepo.get_containers_list.return_value = []
+        localrepo.get_imagerepos.return_value = []
+        localrepo.get_volumes_list.return_value = ["data", "cache"]
+        localrepo.get_volume_containers.side_effect = \
+            lambda name: ["c1"] if name == "data" else []
+        localrepo.get_volume_size.return_value = 2
+        localrepo.del_volume.return_value = True
+        status, out, dummy = self._capture(
+            extras.system_prune, localrepo, "all", True, all_images=True,
+            volumes=True)
+        self.assertEqual(status, 0)
+        localrepo.del_volume.assert_called_once_with("cache")
+        self.assertIn("Deleted Volumes:", out)
+        self.assertIn("cache", out)
+        self.assertIn("Total reclaimed space: 2.00MB", out)
 
 
 if __name__ == '__main__':

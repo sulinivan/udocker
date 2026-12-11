@@ -3,6 +3,7 @@
 
 import sys
 import os
+import socket
 import subprocess
 import platform
 import stat
@@ -18,6 +19,7 @@ from udocker.utils.fileutil import FileUtil
 from udocker.utils.uvolume import Uvolume
 from udocker.utils.filebind import FileBind
 from udocker.utils.runcenv import runc_container_id, runtime_env
+from udocker.utils import capabilities as capabilities_util
 from udocker.utils import ulimits as ulimits_util
 
 
@@ -141,7 +143,9 @@ class RuncEngine(ExecutionEngineCommon):
         """Set spec values"""
         json_obj = self._container_specjson
         json_obj["root"]["path"] = os.path.realpath(self.container_root)
-        json_obj["root"]["readonly"] = False
+        json_obj["root"]["readonly"] = bool(self.opt.get("readonly"))
+        json_obj["process"]["noNewPrivileges"] = \
+            bool(self.opt.get("nonewprivs"))
         json_obj["hostname"] = self.opt["hostname"] or platform.node()
 
         if self.opt["cwd"]:
@@ -190,6 +194,14 @@ class RuncEngine(ExecutionEngineCommon):
         except ValueError:
             pass
 
+    def _add_namespace_spec(self, namespace):
+        """Add a new namespace to the spec when it is missing"""
+        json_obj = self._container_specjson
+        present = [item.get("type")
+                   for item in json_obj["linux"]["namespaces"]]
+        if namespace not in present:
+            json_obj["linux"]["namespaces"].append({"type": namespace})
+
     def _uid_check(self):
         """Check the uid_map string for container run command"""
         if ("user" in self.opt and self.opt["user"] != "0" and
@@ -198,19 +210,22 @@ class RuncEngine(ExecutionEngineCommon):
                       l=Msg.WAR)
 
     def _add_capabilities_spec(self):
-        """Set the spec capabilities"""
-        if not Config.conf['runc_capabilities']:
+        """Set the spec capabilities, honouring --cap-drop"""
+        drop = self.opt.get("capdrop") or []
+        configured = Config.conf['runc_capabilities']
+        if not (configured or drop):
             return
-        self._container_specjson["process"]["capabilities"]["ambient"] = \
-            Config.conf['runc_capabilities']
-        self._container_specjson["process"]["capabilities"]["bounding"] = \
-            Config.conf['runc_capabilities']
-        self._container_specjson["process"]["capabilities"]["effective"] = \
-            Config.conf['runc_capabilities']
-        self._container_specjson["process"]["capabilities"]["inheritable"] = \
-            Config.conf['runc_capabilities']
-        self._container_specjson["process"]["capabilities"]["permitted"] = \
-            Config.conf['runc_capabilities']
+        if configured:
+            capabilities = list(configured)
+        else:
+            capabilities = list(
+                self._container_specjson["process"].get(
+                    "capabilities", {}).get("bounding", []))
+        capabilities = capabilities_util.without(capabilities, drop)
+        for name in ("ambient", "bounding", "effective", "inheritable",
+                     "permitted"):
+            self._container_specjson["process"]["capabilities"][name] = \
+                list(capabilities)
 
     def _add_device_spec(self, dev_path, mode="rwm"):
         """Add device to the configuration"""
@@ -289,6 +304,12 @@ class RuncEngine(ExecutionEngineCommon):
                 return index
         return None
 
+    def _set_shm_size(self):
+        """Mount /dev/shm with the --shm-size size (2 GiB by default)"""
+        shm_size = self.opt.get("shmsize") or 2 * 1024 ** 3
+        self._mod_mount_spec("shm", "/dev/shm",
+                             {"options": ["size=%d" % int(shm_size)]})
+
     def _mod_mount_spec(self, host_source, cont_dest, new):
         """Modify mount spec"""
         index = self._sel_mount_spec(host_source, cont_dest)
@@ -341,6 +362,49 @@ class RuncEngine(ExecutionEngineCommon):
         """
         return
 
+    def _apply_namespace_options(self):
+        """Apply --ipc/--pid/--uts to the OCI namespaces and mounts"""
+        ipc = str(self.opt.get("ipc") or "")
+        if ipc == "host":
+            self._del_namespace_spec("ipc")
+            # docker shares the host /dev/shm together with the ipc space
+            self._del_mount_spec("shm", "/dev/shm")
+            self._del_mount_spec("mqueue", "/dev/mqueue")
+            self._add_mount_spec("/dev/shm", "/dev/shm", rwmode=True)
+        elif ipc == "none":
+            self._del_mount_spec("shm", "/dev/shm")
+        if str(self.opt.get("pid") or "") == "host":
+            self._del_namespace_spec("pid")
+            # a rootless runtime cannot mount a fresh procfs without a pid
+            # namespace, so the host one is bind mounted instead
+            self._del_mount_spec("proc", "/proc")
+            self._add_mount_spec("/proc", "/proc", rwmode=True)
+        if str(self.opt.get("uts") or "") == "host":
+            self._del_namespace_spec("uts")
+            # without a UTS namespace sethostname would touch the host, so
+            # the spec hostname is cleared and the host name file is bind
+            # mounted instead (/etc/hostname is not on every host)
+            self._container_specjson["hostname"] = ""
+            hostname_file = self._host_hostname_file()
+            if hostname_file:
+                self._add_mount_spec(hostname_file, "/etc/hostname")
+
+    def _host_hostname_file(self):
+        """File holding the host hostname for a --uts=host container"""
+        try:
+            name = socket.gethostname()
+        except (OSError, AttributeError):
+            return ""
+        if not name or not self._container_specdir:
+            return ""
+        path = os.path.join(self._container_specdir, "hostname")
+        try:
+            with open(path, "w") as filep:
+                filep.write(name + "\n")
+        except (IOError, OSError):
+            return ""
+        return path
+
     def _proot_overlay(self, proot_mode="P2"):
         """Execute proot within runc"""
         xmode = self.exec_mode.get_mode()
@@ -362,8 +426,20 @@ class RuncEngine(ExecutionEngineCommon):
         if env_noseccomp:
             self._container_specjson["process"]["env"].append(env_noseccomp)
 
+        # proot needs a writable temp dir; a read-only rootfs has none, so
+        # it gets a private one mounted outside the container root tree
+        proot_tmp = "/tmp"
+        if self.opt.get("readonly"):
+            host_tmp = os.path.join(self._container_specdir, "proot-tmp")
+            if not FileUtil(host_tmp).isdir():
+                FileUtil(host_tmp).mkdir()
+            if FileUtil(host_tmp).isdir() and \
+                    self._create_mountpoint(host_tmp, "/.udocker/tmp",
+                                            dirs_only=True):
+                self._add_mount_spec(host_tmp, "/.udocker/tmp", rwmode=True)
+                proot_tmp = "/.udocker/tmp"
         self._container_specjson["process"]["env"].append(
-            "PROOT_TMP_DIR=/tmp")
+            "PROOT_TMP_DIR=" + proot_tmp)
 
         host_executable = preng.executable
         cont_executable = "/.udocker/bin/" + os.path.basename(host_executable)
@@ -430,12 +506,16 @@ class RuncEngine(ExecutionEngineCommon):
             self._del_mount_spec("mqueue", "/dev/mqueue")
 
         self._del_mount_spec("cgroup", "/sys/fs/cgroup")
-        self._del_namespace_spec("network")
+        if self.opt.get("netmode") == "none":
+            self._add_namespace_spec("network")
+        else:
+            self._del_namespace_spec("network")
         self._set_id_mappings()
         self._add_volume_bindings()
         self._add_devices()
         self._add_capabilities_spec()
-        self._mod_mount_spec("shm", "/dev/shm", {"options": ["size=2g"]})
+        self._set_shm_size()
+        self._apply_namespace_options()
         if self.engine_type == "runsc":
             self._del_namespace_spec("user")
         self._proot_overlay()

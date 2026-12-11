@@ -30,7 +30,7 @@ def _run_options(engine, args):
     with patch('udocker.cli.DockerIoAPI'), \
             patch('udocker.cli.LocalFileAPI'), \
             patch('udocker.cli.KeyStore'):
-        localrepo.homedir = "/home/user"
+        localrepo.topdir = "/home/user"
         cli = UdockerCLI(localrepo)
     cli._get_run_options(cmdp, engine)
     return cmdp
@@ -120,7 +120,7 @@ class DockerOptionsTestCase(TestCase):
     def test_06_detach_argv(self):
         """Test06 -P is replaced by explicit -p for the monitor"""
         localrepo = Mock()
-        localrepo.homedir = "/home/user"
+        localrepo.topdir = "/home/user"
         with patch('udocker.cli.DockerIoAPI'), \
                 patch('udocker.cli.LocalFileAPI'), \
                 patch('udocker.cli.KeyStore'):
@@ -139,7 +139,7 @@ class DockerOptionsTestCase(TestCase):
     def test_07_publish_all(self):
         """Test07 -P maps the image exposed ports to free host ports"""
         localrepo = Mock()
-        localrepo.homedir = "/home/user"
+        localrepo.topdir = "/home/user"
         with patch('udocker.cli.DockerIoAPI'), \
                 patch('udocker.cli.LocalFileAPI'), \
                 patch('udocker.cli.KeyStore'):
@@ -168,7 +168,7 @@ class DockerOptionsTestCase(TestCase):
         with open(os.path.join(ref_dir, "volumes.json"), "w") as filep:
             json.dump(["/src:/data"], filep)
         localrepo = Mock()
-        localrepo.homedir = "/home/user"
+        localrepo.topdir = "/home/user"
         localrepo.get_container_id.return_value = "REF"
         localrepo.cd_container.return_value = ref_dir
         with patch('udocker.cli.DockerIoAPI'), \

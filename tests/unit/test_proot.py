@@ -3,6 +3,7 @@
 udocker unit tests: PRootEngine
 """
 
+import sys
 from unittest import TestCase, main
 from unittest.mock import Mock, patch
 from udocker.config import Config
@@ -218,6 +219,30 @@ class PRootEngineTestCase(TestCase):
         self.assertTrue(mock_run_init.called)
         self.assertTrue(mock_call.called)
         self.assertTrue(mock_envupd.called)
+
+    def test_08_exec_command_capture(self):
+        """Test08 capture returns the output, even with tty requested"""
+        prex = PRootEngine(self.local, self.xmode)
+        prex.opt["tty"] = False
+        (status, output) = prex._exec_command(
+            [sys.executable, "-c", "print('hello')"], capture=True)
+        self.assertEqual((status, output.strip()), (0, "hello"))
+        (status, dummy) = prex._exec_command(
+            [sys.executable, "-c", "raise SystemExit(7)"], capture=True)
+        self.assertEqual(status, 7)
+        prex.opt["tty"] = True
+        (status, output) = prex._exec_command(
+            [sys.executable, "-c", "print('tty')"], capture=True)
+        self.assertEqual((status, output.strip()), (0, "tty"))
+
+    def test_09_opt_isolated(self):
+        """Test09 every engine gets its own copy of the run options"""
+        first = PRootEngine(self.local, self.xmode)
+        second = PRootEngine(self.local, self.xmode)
+        first.opt["vol"].append("/a:/b")
+        first.opt["env"].append("X=1")
+        self.assertNotIn("/a:/b", second.opt["vol"])
+        self.assertNotIn("X", dict(list(second.opt["env"])))
 
 
 if __name__ == '__main__':

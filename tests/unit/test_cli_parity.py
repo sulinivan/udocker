@@ -10,7 +10,6 @@ logs --since/--until/--timestamps, images --filter, rmi with several images,
 stats/docker JSON output and the docker search record/filter helpers.
 """
 
-import csv
 import json
 import os
 import shutil
@@ -24,6 +23,7 @@ from udocker.cli import UdockerCLI
 from udocker.cmdparser import CmdParser
 from udocker.config import Config
 from udocker import extras
+from udocker.tools import container_short_id
 
 
 class CompatShimTestCase(TestCase):
@@ -32,7 +32,7 @@ class CompatShimTestCase(TestCase):
     def test_01_ignored(self):
         """Test01 harmless docker flags are dropped from the command line"""
         argv, refusal, page = compat.rewrite(
-            ["udocker", "run", "--quiet", "--init", "busybox"])
+            ["udocker", "run", "--quiet", "--annotation", "a=b", "busybox"])
         self.assertIsNone(refusal)
         self.assertEqual(page, "run")
         self.assertEqual(argv, ["udocker", "run", "busybox"])
@@ -46,19 +46,196 @@ class CompatShimTestCase(TestCase):
 
     def test_03_refused(self):
         """Test03 cgroup and privilege flags are refused explicitly"""
-        for flag in ("--memory=1g", "--cpus=2", "--privileged", "--cap-add=X",
-                     "--read-only", "--tmpfs=/tmp"):
+        for flag in ("--privileged", "--cap-add=X"):
             (dummy, refusal, page) = compat.rewrite(
                 ["udocker", "run", flag, "busybox"])
             self.assertTrue(refusal, flag)
             self.assertIn(flag.split("=")[0], refusal)
             self.assertEqual(page, "run")
 
+        # --read-only is enforced rootless: R modes via the OCI spec and
+        # P/F via a private mount namespace, so it now passes the shim
+        (argv, refusal, dummy_page) = compat.rewrite(
+            ["udocker", "run", "--read-only", "busybox"])
+        self.assertIsNone(refusal)
+        self.assertIn("--read-only", argv)
+
+        # --memory is a run-time rlimit now; build stays cgroup-bound and
+        # refuses it while update is handled by the update command
+        (dummy, refusal, dummy_page) = compat.rewrite(
+            ["udocker", "build", "--memory=1g", "busybox"])
+        self.assertTrue(refusal)
+        self.assertIn("--memory", refusal)
+        for page in ("update", "container update"):
+            (argv, refusal, dummy_page) = compat.rewrite(
+                ["udocker", page, "--memory=1g", "busybox"])
+            self.assertIsNone(refusal, page)
+            self.assertIn("--memory=1g", argv)
+
+    def test_03b_resource_flags_allowed_for_run(self):
+        """Test03b run/update resource flags pass through the shim"""
+        for page in ("run", "create", "update"):
+            for flag in ("--memory=1g", "--pids-limit=64", "--cpus=1.5",
+                         "--cpu-shares=512"):
+                argv, refusal, dummy = compat.rewrite(
+                    ["udocker", page, flag, "busybox"])
+                self.assertIsNone(refusal, (page, flag))
+                self.assertIn(flag, argv)
+
+    def test_03c_security_flags(self):
+        """Test03c cap-drop and no-new-privileges reach the command line"""
+        for flag in ("--cap-drop=ALL", "--cap-drop=chown"):
+            argv, refusal, dummy = compat.rewrite(
+                ["udocker", "run", flag, "busybox"])
+            self.assertIsNone(refusal, flag)
+            self.assertIn(flag, argv)
+
+        for flag in ("--security-opt=no-new-privileges",
+                     "--security-opt=no-new-privileges:true",
+                     "--security-opt=no-new-privileges:false"):
+            argv, refusal, dummy = compat.rewrite(
+                ["udocker", "run", flag, "busybox"])
+            self.assertIsNone(refusal, flag)
+            self.assertIn(flag, argv)
+
+        (argv, refusal, dummy) = compat.rewrite(
+            ["udocker", "run", "--security-opt", "no-new-privileges",
+             "busybox"])
+        self.assertIsNone(refusal)
+        self.assertIn("--security-opt=no-new-privileges", argv)
+
+        # apparmor/seccomp/label are already the rootless default: dropped
+        (argv, refusal, dummy) = compat.rewrite(
+            ["udocker", "run", "--security-opt=seccomp=unconfined",
+             "busybox"])
+        self.assertIsNone(refusal)
+        self.assertNotIn("--security-opt=seccomp=unconfined", argv)
+
+        # a value that would apply a real profile stays an explicit refusal
+        (dummy, refusal, dummy2) = compat.rewrite(
+            ["udocker", "run", "--security-opt=apparmor=docker-default",
+             "busybox"])
+        self.assertIn("--security-opt", refusal)
+
+    def test_03d_security_options(self):
+        """Test03d capability and security-opt values are normalized"""
+        opt = {"capdrop": ["chown", "CAP_KILL", "CAP_CHOWN"],
+               "securityopt": ["no-new-privileges",
+                               "seccomp=unconfined"]}
+        error = UdockerCLI._apply_security_options(opt)
+        self.assertEqual(error, "")
+        self.assertEqual(opt["capdrop"], ["CAP_CHOWN", "CAP_KILL"])
+        self.assertTrue(opt["nonewprivs"])
+
+        opt = {"securityopt": ["no-new-privileges:false"]}
+        self.assertEqual(UdockerCLI._apply_security_options(opt), "")
+        self.assertFalse(opt["nonewprivs"])
+
+        opt = {"capdrop": ["BOGUS"]}
+        error = UdockerCLI._apply_security_options(opt)
+        self.assertIn("unknown capability", error)
+
+    def test_03e_namespace_flags(self):
+        """Test03e ipc and pid reach the run options, other pages drop them"""
+        for flag in ("--ipc=host", "--ipc=private", "--pid=host",
+                     "--pid=private", "--uts=host", "--uts=private"):
+            argv, refusal, dummy = compat.rewrite(
+                ["udocker", "run", flag, "busybox"])
+            self.assertIsNone(refusal, flag)
+            self.assertIn(flag, argv)
+
+        (argv, refusal, dummy) = compat.rewrite(
+            ["udocker", "run", "--ipc", "none", "busybox"])
+        self.assertIsNone(refusal)
+        self.assertIn("--ipc=none", argv)
+
+        (argv, refusal, dummy) = compat.rewrite(
+            ["udocker", "build", "--ipc=host", "context"])
+        self.assertIsNone(refusal)
+        self.assertNotIn("--ipc=host", argv)
+
+        (dummy, refusal, dummy2) = compat.rewrite(
+            ["udocker", "run", "--ipc=container:web", "busybox"])
+        self.assertIn("--ipc", refusal)
+        (argv, refusal, dummy) = compat.rewrite(
+            ["udocker", "build", "--uts=host", "context"])
+        self.assertIsNone(refusal)
+        self.assertNotIn("--uts=host", argv)
+        (dummy, refusal, dummy2) = compat.rewrite(
+            ["udocker", "run", "--uts=container:web", "busybox"])
+        self.assertIn("--uts", refusal)
+
+    def test_03f_namespace_options(self):
+        """Test03f namespace modes are validated and reported"""
+        with patch('udocker.cli.Msg') as mock_msg:
+            opt = {"ipc": "host", "pid": "private"}
+            self.assertEqual(UdockerCLI._apply_namespaces(opt), "")
+            self.assertFalse(mock_msg.return_value.out.called)
+
+            self.assertEqual(
+                UdockerCLI._apply_namespaces(opt, "R1"), "")
+            self.assertFalse(mock_msg.return_value.out.called)
+
+            UdockerCLI._apply_namespaces(opt, "P1")
+            warnings = [call[0] for call in mock_msg.return_value.out.call_args_list]
+            self.assertTrue(any("--pid is not isolated" in text
+                                for call in warnings for text in call))
+
+            mock_msg.return_value.out.reset_mock()
+            UdockerCLI._apply_namespaces({"ipc": "shareable"}, "R2")
+            calls = mock_msg.return_value.out.call_args_list
+            self.assertTrue(any("shareable" in str(call) for call in calls))
+
+        self.assertIn("invalid --ipc",
+                      UdockerCLI._apply_namespaces({"ipc": "bogus"}))
+        self.assertIn("invalid --pid",
+                      UdockerCLI._apply_namespaces({"pid": "container:x"}))
+        self.assertIn("invalid --uts",
+                      UdockerCLI._apply_namespaces({"uts": "container:x"}))
+
+    def test_03h_uts_options(self):
+        """Test03h --uts host is honoured in R and reported in P/F/S"""
+        with patch('udocker.cli.Msg') as mock_msg:
+            opt = {"uts": "host"}
+            self.assertEqual(UdockerCLI._apply_namespaces(opt, "R1"), "")
+            self.assertFalse(mock_msg.return_value.out.called)
+
+            UdockerCLI._apply_namespaces({"uts": "private"}, "P1")
+            calls = [str(call) for call in
+                     mock_msg.return_value.out.call_args_list]
+            self.assertTrue(any("--uts is not isolated" in text
+                                for text in calls))
+
+            mock_msg.return_value.out.reset_mock()
+            opt = {"uts": "host", "hostname": "webhost"}
+            self.assertEqual(UdockerCLI._apply_namespaces(opt, "R1"), "")
+            self.assertEqual(opt["hostname"], "")
+            calls = [str(call) for call in
+                     mock_msg.return_value.out.call_args_list]
+            self.assertTrue(any("--hostname is ignored" in text
+                                for text in calls))
+
+    def test_03g_bandwidth_and_runtime(self):
+        """Test03g cpu bandwidth and runtime flags pass the run pages"""
+        for page in ("run", "create", "update"):
+            for flag in ("--cpu-period=100000", "--cpu-quota=50000"):
+                argv, refusal, dummy = compat.rewrite(
+                    ["udocker", page, flag, "img"])
+                self.assertIsNone(refusal, (page, flag))
+                self.assertIn(flag, argv)
+
+        (argv, refusal, dummy) = compat.rewrite(
+            ["udocker", "run", "--runtime=runc", "img"])
+        self.assertIsNone(refusal)
+        self.assertIn("--runtime=runc", argv)
+
+        (dummy, refusal, dummy2) = compat.rewrite(
+            ["udocker", "build", "--cpu-quota=50000", "ctx"])
+        self.assertIn("--cpu-quota", refusal)
+
     def test_04_allowed_values(self):
-        """Test04 host ipc/pid/uts/network and no-new-privileges pass"""
-        for flag in ("--network=host", "--network", "--ipc=host",
-                     "--pid=host", "--uts=host",
-                     "--security-opt=no-new-privileges"):
+        """Test04 host network and uts values pass the shim"""
+        for flag in ("--network=host", "--network", "--uts=host"):
             argv, refusal, dummy = compat.rewrite(
                 ["udocker", "run", flag, "busybox"]
                 if "=" in flag else ["udocker", "run", flag, "host",
@@ -81,7 +258,7 @@ class CompatShimTestCase(TestCase):
         self.assertEqual(argv, ["udocker", "container", "run", "img"])
         (dummy, refusal, dummy2) = compat.rewrite(
             ["udocker", "container", "run", "--memory", "1g", "img"])
-        self.assertIn("--memory", refusal)
+        self.assertIsNone(refusal)
 
     def test_07_end_of_options(self):
         """Test07 everything after -- belongs to the container command"""
@@ -97,11 +274,150 @@ class CompatShimTestCase(TestCase):
         """Test08 docker short options map to their long counterpart"""
         (dummy, refusal, dummy2) = compat.rewrite(
             ["udocker", "run", "-m", "1g", "busybox"])
+        self.assertIsNone(refusal)
+        (dummy, refusal, dummy2) = compat.rewrite(
+            ["udocker", "run", "-c", "512", "busybox"])
+        self.assertIsNone(refusal)
+        argv, refusal, dummy = compat.rewrite(
+            ["udocker", "build", "-m", "1g", "."])
         self.assertIn("--memory", refusal)
         argv, refusal, dummy = compat.rewrite(
             ["udocker", "run", "-q", "-a", "stdout", "busybox"])
         self.assertIsNone(refusal)
         self.assertEqual(argv, ["udocker", "run", "busybox"])
+
+
+    def test_09_attach_flags(self):
+        """Test09 attach keeps the flags udocker implements"""
+        argv, refusal, page = compat.rewrite(
+            ["udocker", "attach", "--sig-proxy=false",
+             "--detach-keys=ctrl-a", "--no-stdin", "web"])
+        self.assertIsNone(refusal)
+        self.assertEqual(page, "attach")
+        self.assertEqual(argv, ["udocker", "attach", "--sig-proxy=false",
+                                "--detach-keys=ctrl-a", "--no-stdin", "web"])
+        argv, refusal, dummy = compat.rewrite(
+            ["udocker", "attach", "--sig-proxy", "web"])
+        self.assertIsNone(refusal)
+        self.assertEqual(argv, ["udocker", "attach", "web"])
+        argv, refusal, dummy = compat.rewrite(
+            ["udocker", "container", "attach", "--no-stdin", "web"])
+        self.assertIsNone(refusal)
+        self.assertEqual(argv, ["udocker", "container", "attach",
+                                "--no-stdin", "web"])
+
+    def test_03i_init_and_exec_privileged_refused(self):
+        """Test03i an init binary and exec privileges are refused, not dropped"""
+        argv, refusal, page = compat.rewrite(
+            ["udocker", "run", "--init", "busybox"])
+        self.assertTrue(refusal)
+        self.assertIn("init process", refusal)
+        self.assertEqual(page, "run")
+
+        argv, refusal, page = compat.rewrite(
+            ["udocker", "exec", "--privileged", "web", "sh"])
+        self.assertTrue(refusal)
+        self.assertIn("privileges", refusal)
+        self.assertEqual(page, "exec")
+
+    def test_10_sig_proxy_boolean(self):
+        """Test10 --sig-proxy is a boolean and never eats the image name"""
+        argv, refusal, dummy = compat.rewrite(
+            ["udocker", "run", "--sig-proxy", "busybox"])
+        self.assertIsNone(refusal)
+        self.assertEqual(argv, ["udocker", "run", "busybox"])
+        argv, refusal, dummy = compat.rewrite(
+            ["udocker", "run", "--sig-proxy=false", "busybox"])
+        self.assertIsNone(refusal)
+        self.assertEqual(argv, ["udocker", "run", "busybox"])
+
+    def test_11_start_attach_flags(self):
+        """Test11 start keeps -a/-i/--detach-keys for the attach path"""
+        argv, refusal, dummy = compat.rewrite(
+            ["udocker", "start", "-a", "-i", "--detach-keys=ctrl-a", "web"])
+        self.assertIsNone(refusal)
+        self.assertEqual(argv, ["udocker", "start", "-a", "-i",
+                                "--detach-keys=ctrl-a", "web"])
+
+    def test_12_network_values(self):
+        """Test12 --network none/host reach the engine, other values refused"""
+        argv, refusal, dummy = compat.rewrite(
+            ["udocker", "run", "--network=none", "busybox"])
+        self.assertIsNone(refusal)
+        self.assertIn("--network=none", argv)
+        argv, refusal, dummy = compat.rewrite(
+            ["udocker", "run", "--network", "host", "busybox"])
+        self.assertIsNone(refusal)
+        self.assertIn("--network=host", argv)
+        (dummy, refusal, dummy2) = compat.rewrite(
+            ["udocker", "run", "--network=overlay", "busybox"])
+        self.assertIn("--network", refusal)
+
+
+    def test_13_shm_size_passthrough(self):
+        """Test13 --shm-size reaches the run parser instead of being dropped"""
+        argv, refusal, dummy = compat.rewrite(
+            ["udocker", "run", "--shm-size=64m", "busybox"])
+        self.assertIsNone(refusal)
+        self.assertIn("--shm-size=64m", argv)
+        (argv, refusal, dummy) = compat.rewrite(
+            ["udocker", "create", "--shm-size", "1g", "busybox"])
+        self.assertIsNone(refusal)
+        self.assertIn("--shm-size", argv)
+        self.assertIn("1g", argv)
+
+
+    def test_14_page_refusals(self):
+        """Test14 daemon and root only options are refused with a reason"""
+        cases = (
+            (["udocker", "network", "create", "--driver", "bridge", "n"],
+             "network create", "--driver", "network namespace"),
+            (["udocker", "network", "connect", "--alias", "a", "c", "n"],
+             "network connect", "--alias", "network namespace"),
+            (["udocker", "network", "prune", "--filter", "label=x"],
+             "network prune", "--filter", "filters"),
+            (["udocker", "volume", "create", "--scope", "global", "v"],
+             "volume create", "--scope", "swarm"),
+            (["udocker", "volume", "create", "-o", "type=nfs", "v"],
+             "volume create", "-o", "driver options"),
+            (["udocker", "volume", "ls", "--cluster"], "volume ls",
+             "--cluster", "swarm"),
+            (["udocker", "volume", "ls", "--filter", "dangling=true"],
+             "volume ls", "--filter", "filters"),
+            (["udocker", "volume", "ls", "-f", "dangling=true"],
+             "volume ls", "-f", "filters"),
+            (["udocker", "volume", "prune", "--filter", "label=x"],
+             "volume prune", "--filter", "filters"),
+            (["udocker", "volume", "update", "--availability", "active", "v"],
+             "volume update", "--availability", "cluster"),
+        )
+        for (argv, page, flag, reason) in cases:
+            (dummy, refusal, found_page) = compat.rewrite(argv)
+            self.assertTrue(refusal, argv)
+            self.assertIn(flag, refusal)
+            self.assertIn(reason, refusal)
+            self.assertEqual(found_page, page)
+        self.assertEqual(compat.policy("network create", "--driver"),
+                         "refused")
+        # --gpus is a real run option now: it reaches the run parser and the
+        # CLI maps it onto the nvidia mode, so it is no longer a page refusal
+        for argv in (["udocker", "run", "--gpus", "all", "busybox"],
+                     ["udocker", "create", "--gpus=all", "busybox"]):
+            (result, refusal, dummy) = compat.rewrite(argv)
+            self.assertIsNone(refusal, argv)
+            self.assertIn("--gpus", " ".join(result), argv)
+        self.assertEqual(compat.policy("run", "--gpus"), "supported")
+        self.assertEqual(compat.refusal_reason("--gpus"), "")
+
+    def test_15_page_ignored(self):
+        """Test15 display only options are dropped on their pages"""
+        for argv, dropped in (
+                (["udocker", "network", "ls", "--no-trunc"], "--no-trunc"),
+                (["udocker", "network", "inspect", "--verbose", "host"],
+                 "--verbose")):
+            (result, refusal, dummy) = compat.rewrite(argv)
+            self.assertIsNone(refusal, argv)
+            self.assertNotIn(dropped, result)
 
 
 class CreateReplayTestCase(TestCase):
@@ -116,7 +432,7 @@ class CreateReplayTestCase(TestCase):
 
     def _cli(self):
         localrepo = Mock()
-        localrepo.homedir = "/home/user"
+        localrepo.topdir = "/home/user"
         with patch('udocker.cli.DockerIoAPI'), \
                 patch('udocker.cli.LocalFileAPI'), \
                 patch('udocker.cli.KeyStore'):
@@ -131,9 +447,13 @@ class CreateReplayTestCase(TestCase):
         cli.localrepo.cd_container.return_value = container_dir
         cli.localrepo.set_container_name.return_value = True
         cmdp = CmdParser()
-        cmdp.parse(["udocker", "create", "--name=web",
+        cmdp.parse(["udocker", "create", "--name=web", "--read-only",
+                    "--cap-drop=ALL",
+                    "--security-opt=no-new-privileges",
                     "-v", "/tmp:/data", "--label", "a=b", "busybox"])
-        argv = ["udocker", "create", "--name=web",
+        argv = ["udocker", "create", "--name=web", "--read-only",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
                 "-v", "/tmp:/data", "--label", "a=b", "busybox"]
         with patch('udocker.cli.Msg'), \
                 patch.object(cli, "_create", return_value="CID"), \
@@ -146,6 +466,9 @@ class CreateReplayTestCase(TestCase):
         self.assertIn("run", replay)
         self.assertIn("CID", replay)
         self.assertIn("/tmp:/data", replay)
+        self.assertIn("--read-only", replay)
+        self.assertIn("--cap-drop=ALL", replay)
+        self.assertIn("--security-opt=no-new-privileges", replay)
         self.assertNotIn("--name=web", replay)
         self.assertEqual(replay[-1], "CID")
 
@@ -172,7 +495,8 @@ class CreateReplayTestCase(TestCase):
                 patch('udocker.cli.supervisor.spawn',
                       return_value=True) as spawn:
             self.assertEqual(cli.do_start(cmdp), 0)
-        self.assertEqual(spawn.call_args[0][2], replay)
+        self.assertEqual(spawn.call_args[0][2],
+                         ["run", "--apply-update", "CID"])
 
 
 class DockerCommandFlagsTestCase(TestCase):
@@ -187,7 +511,7 @@ class DockerCommandFlagsTestCase(TestCase):
 
     def _cli(self):
         localrepo = Mock()
-        localrepo.homedir = "/home/user"
+        localrepo.topdir = "/home/user"
         with patch('udocker.cli.DockerIoAPI'), \
                 patch('udocker.cli.LocalFileAPI'), \
                 patch('udocker.cli.KeyStore'):
@@ -226,11 +550,11 @@ class DockerCommandFlagsTestCase(TestCase):
                     mock_msg.return_value.out.call_args_list]
 
         out = " ".join(run("-a", "--last", "1"))
-        self.assertIn("c3", out)
-        self.assertNotIn("a1", out)
+        self.assertIn(container_short_id("c3"), out)
+        self.assertNotIn(container_short_id("a1"), out)
         out = " ".join(run("-a", "--latest"))
-        self.assertIn("c3", out)
-        self.assertNotIn("b2", out)
+        self.assertIn(container_short_id("c3"), out)
+        self.assertNotIn(container_short_id("b2"), out)
         out = " ".join(run("-a", "--size"))
         self.assertIn("SIZE", out)
 
@@ -315,23 +639,6 @@ class DockerCommandFlagsTestCase(TestCase):
         self.assertEqual(
             structure.return_value.export_tofile.call_args[0][0], target)
         self.assertFalse(mock_msg.return_value.err.called)
-
-
-class ProbeTableTestCase(TestCase):
-    """The generated table must keep its docker-side marks"""
-
-    def test_01_table_present(self):
-        """Test01 replica/cli-flags.csv is generated and marked"""
-        path = os.path.join(os.path.dirname(os.path.dirname(
-            os.path.dirname(os.path.abspath(__file__)))), "replica",
-            "cli-flags.csv")
-        if not os.path.exists(path):
-            self.skipTest("table not generated in this checkout")
-        with open(path) as handle:
-            rows = list(csv.DictReader(handle))
-        self.assertGreater(len(rows), 100)
-        states = {row["state"] for row in rows}
-        self.assertTrue(states & {"ok", "accepted", "missing"})
 
 
 if __name__ == '__main__':

@@ -16,6 +16,7 @@ from unittest import TestCase, main
 from unittest.mock import Mock, patch
 from urllib.parse import urlparse, parse_qs
 
+from udocker import manifest
 from udocker.config import Config
 from udocker.docker import DockerIoAPI, RegistryUploader
 
@@ -27,6 +28,8 @@ class FakeRegistry(object):
         self.blobs = {}
         self.pending = b""
         self.manifest = None
+        self.manifests = {}
+        self.content_types = []
         self.headers_seen = []
         self.server = HTTPServer(("127.0.0.1", 0), self._handler())
         self.port = self.server.server_address[1]
@@ -70,13 +73,27 @@ class FakeRegistry(object):
                     return
                 if self.path.startswith("/v2/"):
                     auth = self.headers.get("Authorization", "")
-                    if auth.startswith("Bearer "):
-                        self._send(200, b"{}")
-                    else:
+                    if not auth.startswith("Bearer "):
                         self._send(401, b"", {
                             "WWW-Authenticate":
                                 'Bearer realm="%s/token",service="test"'
                                 % registry.url()})
+                        return
+                    parsed = urlparse(self.path)
+                    if parsed.path in registry.manifests:
+                        stored = registry.manifests[parsed.path]
+                        digest = "sha256:" + hashlib.sha256(
+                            stored["body"]).hexdigest()
+                        self._send(200, stored["body"], {
+                            "Content-Type": stored["content_type"],
+                            "Docker-Content-Digest": digest})
+                        return
+                    if "/blobs/" in parsed.path:
+                        digest = parsed.path.split("/blobs/")[-1]
+                        if digest in registry.blobs:
+                            self._send(200, registry.blobs[digest])
+                            return
+                    self._send(200, b"{}")
                     return
                 self._send(404)
 
@@ -102,10 +119,19 @@ class FakeRegistry(object):
 
             def do_PUT(self):
                 size = int(self.headers.get("Content-Length", 0))
+                registry.headers_seen.append(
+                    self.headers.get("Authorization", ""))
                 body = self.rfile.read(size)
                 parsed = urlparse(self.path)
                 if "/manifests/" in parsed.path:
                     registry.manifest = json.loads(body.decode())
+                    registry.manifests[parsed.path] = {
+                        "body": body,
+                        "content_type": self.headers.get(
+                            "Content-Type", ""),
+                    }
+                    registry.content_types.append(
+                        self.headers.get("Content-Type", ""))
                     self._send(201)
                     return
                 digest = parse_qs(parsed.query).get("digest", [""])[0]
@@ -195,6 +221,39 @@ class RegistryPushTestCase(TestCase):
         from udocker.docker import _MethodRequest
         request = _MethodRequest("http://localhost/", method="PATCH")
         self.assertEqual(request.get_method(), "PATCH")
+
+
+    def test_05_push_manifest_list(self):
+        """Test05 a manifest list is uploaded with the list media type"""
+        with patch('udocker.docker.GetURL'):
+            api = DockerIoAPI(None)
+        api.set_registry(self.registry.url())
+        api.set_v2_login_token("dXNlcjpwYXNz")
+        data = manifest.new_list([
+            manifest.descriptor(
+                "sha256:" + "a" * 64, 10,
+                platform={"architecture": "amd64", "os": "linux"}),
+            manifest.descriptor(
+                "sha256:" + "b" * 64, 11,
+                platform={"architecture": "arm64", "os": "linux"}),
+        ])
+        self.assertTrue(api.push_manifest_list("testrepo", "multi", data))
+        stored = self.registry.manifests.get(
+            "/v2/library/testrepo/manifests/multi")
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored["content_type"], manifest.LIST_TYPE)
+        self.assertEqual(json.loads(stored["body"].decode()), data)
+        self.assertIn("Bearer testtoken", self.registry.headers_seen)
+
+    def test_06_push_manifest_list_offline(self):
+        """Test06 a manifest list push fails cleanly without a registry"""
+        with patch('udocker.docker.GetURL'):
+            api = DockerIoAPI(None)
+        api.set_registry("http://127.0.0.1:1")
+        api.set_v2_login_token("dXNlcjpwYXNz")
+        with patch('udocker.docker.Msg'):
+            self.assertFalse(api.push_manifest_list(
+                "testrepo", "multi", manifest.new_list([])))
 
 
 if __name__ == '__main__':

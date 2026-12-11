@@ -27,6 +27,7 @@ from udocker.config import Config
 from udocker.msg import Msg
 from udocker.commonlocalfile import CommonLocalFileApi
 from udocker.helper.unique import Unique
+from udocker.manifest import LIST_TYPE
 from udocker.utils.fileutil import FileUtil
 from udocker.utils.curl import GetURL
 from udocker.utils.chksum import ChkSUM
@@ -216,10 +217,10 @@ class RegistryUploader(object):
             if filename is not None:
                 data.close()
 
-    def put_manifest(self, remoterepo, tag, manifest, auth):
-        """Upload the image manifest"""
+    def put_manifest(self, remoterepo, tag, manifest, auth, media_type=None):
+        """Upload an image manifest or a manifest list"""
         data = json.dumps(manifest).encode("utf-8")
-        headers = {"Content-Type": self.MANIFEST_TYPE}
+        headers = {"Content-Type": media_type or self.MANIFEST_TYPE}
         if auth:
             headers["Authorization"] = auth
         (code, dummy, body) = self._request(
@@ -276,6 +277,14 @@ class RegistryUploader(object):
         return "sha256:" + digest.hexdigest()
 
 
+def _pull_layer_line(layer_id, status):
+    """Docker style pull transcript line with the 12 hex short layer id"""
+    layer_id = str(layer_id)
+    if layer_id.startswith("sha256:"):
+        layer_id = layer_id[len("sha256:"):]
+    return "%s: %s" % (layer_id[:12], status)
+
+
 class DockerIoAPI(object):
     """Class to encapsulate the access to the Docker Hub service
     Allows to search and download images from Docker Hub
@@ -292,6 +301,9 @@ class DockerIoAPI(object):
         self.search_pause = True
         self.search_page = 0
         self.search_ended = False
+        self.pull_quiet = False
+        self.pull_digest = ""
+        self.pull_fetched = False
 
     def set_proxy(self, http_proxy):
         """Select a socks http proxy for API access and file download"""
@@ -526,12 +538,22 @@ class DockerIoAPI(object):
             return True
         return False
 
+    def _pull_line(self, text):
+        """Print one pull transcript line unless --quiet was requested"""
+        if not self.pull_quiet:
+            Msg().out(text)
+
     def get_v1_layers_all(self, endpoint, layer_list):
         """Using a layer list download data and metadata files"""
         files = []
         if layer_list:
             for layer_id in reversed(layer_list):
-                Msg().out("Info: downloading layer", layer_id, l=Msg.INF)
+                cached = FileUtil(self.localrepo.layersdir + '/' + layer_id +
+                                  ".layer").size() > 0
+                if not cached:
+                    self._pull_line(_pull_layer_line(layer_id,
+                                                     "Pulling fs layer"))
+                    self._pull_line(_pull_layer_line(layer_id, "Downloading"))
                 filesize = self.get_v1_image_json(endpoint, layer_id)
                 if not filesize:
                     return []
@@ -540,6 +562,15 @@ class DockerIoAPI(object):
                 if not filesize:
                     return []
                 files.append(layer_id + ".layer")
+                if not cached:
+                    self._pull_line(_pull_layer_line(layer_id,
+                                                     "Verifying Checksum"))
+                    self._pull_line(_pull_layer_line(layer_id,
+                                                     "Download complete"))
+                    self._pull_line(_pull_layer_line(layer_id, "Extracting"))
+                    self._pull_line(_pull_layer_line(layer_id,
+                                                     "Pull complete"))
+                    self.pull_fetched = True
         return files
 
     def _get_v2_auth(self, www_authenticate, retry):
@@ -720,10 +751,23 @@ class DockerIoAPI(object):
                     blob = layer["blobSum"]
                 elif "digest" in layer:
                     blob = layer["digest"]
-                Msg().out("Info: downloading layer", blob, l=Msg.INF)
+                cached = FileUtil(self.localrepo.layersdir + '/' +
+                                  blob).size() > 0
+                if not cached:
+                    self._pull_line(_pull_layer_line(blob,
+                                                     "Pulling fs layer"))
+                    self._pull_line(_pull_layer_line(blob, "Downloading"))
                 if not self.get_v2_image_layer(imagerepo, blob):
                     return []
                 files.append(blob)
+                if not cached:
+                    self._pull_line(_pull_layer_line(blob,
+                                                     "Verifying Checksum"))
+                    self._pull_line(_pull_layer_line(blob,
+                                                     "Download complete"))
+                    self._pull_line(_pull_layer_line(blob, "Extracting"))
+                    self._pull_line(_pull_layer_line(blob, "Pull complete"))
+                    self.pull_fetched = True
         return files
 
     def get_v2(self, imagerepo, tag, platform=""):
@@ -738,6 +782,8 @@ class DockerIoAPI(object):
         if status != 200:
             Msg().err("Error: pulling manifest:")
             return []
+        self.pull_digest = str(
+            self._header(hdr_data, "docker-content-digest") or "")
         if not manifest:
             Msg().err("no manifest for given image and platform")
             return []
@@ -856,10 +902,28 @@ class DockerIoAPI(object):
                 self.index_url = index_url
         return (imagerepo, remoterepo)
 
+    def _pull_status(self, imagerepo, tag):
+        """Print the docker style digest and final pull status lines"""
+        if self.pull_quiet:
+            if self.pull_digest:
+                Msg().out(self.pull_digest)
+            return
+        if self.pull_digest:
+            Msg().out("Digest:", self.pull_digest)
+        if self.pull_fetched:
+            Msg().out("Status: Downloaded newer image for",
+                      imagerepo + ":" + tag)
+        else:
+            Msg().out("Status: Image is up to date for",
+                      imagerepo + ":" + tag)
+
     def get(self, imagerepo, tag, platform=""):
         """Pull a docker image from a v2 registry or v1 index"""
         Msg().out("Debug: get imagerepo: %s tag: %s" % (imagerepo, tag), l=Msg.DBG)
         (imagerepo, remoterepo) = self._parse_imagerepo(imagerepo)
+        self.pull_digest = ""
+        self.pull_fetched = False
+        self._pull_line("%s: Pulling from %s" % (tag, remoterepo))
         if self.localrepo.cd_imagerepo(imagerepo, tag):
             new_repo = False
         else:
@@ -873,6 +937,11 @@ class DockerIoAPI(object):
             files = self.get_v1(remoterepo, tag)  # try v1
         if new_repo and not files:
             self.localrepo.del_imagerepo(imagerepo, tag, False)
+        if files:
+            tag_dir = self.localrepo.cd_imagerepo(imagerepo, tag)
+            if self.pull_digest and tag_dir:
+                FileUtil(tag_dir + "/digest").putdata(self.pull_digest, "w")
+            self._pull_status(imagerepo, tag)
         return files
 
     def get_manifest(self, imagerepo, tag, platform=""):
@@ -883,6 +952,94 @@ class DockerIoAPI(object):
         if self.is_v2():
             return self.get_v2_image_manifest(remoterepo, tag, platform)
         return ({}, {})
+
+    @staticmethod
+    def _header(headers, name):
+        """Case insensitive lookup of a response header"""
+        if not isinstance(headers, dict):
+            return ""
+        value = headers.get(name)
+        if value is not None:
+            return value
+        for (key, item) in headers.items():
+            if str(key).lower() == name:
+                return item
+        return ""
+
+    def get_manifest_info(self, imagerepo, tag):
+        """Fetch a manifest and the digest the registry reports for it
+
+        A manifest list references the exact bytes stored in the registry,
+        so the digest has to come from the registry (Docker-Content-Digest)
+        or from the raw response body; hashing the locally re-serialised
+        copy would produce a digest nobody else knows.
+        Returns (digest, size, media_type, manifest), empty on failure.
+        """
+        (dummy, remoterepo) = self._parse_imagerepo(imagerepo)
+        if not self.is_v2():
+            Msg().err("Error: manifest lists need a registry with API v2")
+            return (None, 0, "", {})
+        url = self.registry_url + "/v2/" + remoterepo + "/manifests/" + tag
+        Msg().out("Debug: manifest url", url, l=Msg.DBG)
+        reqhdr = [
+            'Accept: application/vnd.docker.distribution.manifest.v2+json',
+            'Accept: application/vnd.docker.distribution.manifest.list.v2+json',
+            'Accept: application/vnd.oci.image.manifest.v1+json',
+            'Accept: application/vnd.oci.image.index.v1+json',
+        ]
+        (hdr, buf) = self._get_url(url, header=reqhdr)
+        if self.curl.get_status_code(hdr.data["X-ND-HTTPSTATUS"]) != 200:
+            Msg().err("Error: manifest not found or not authorized:",
+                      imagerepo + ":" + tag)
+            return (None, 0, "", {})
+        raw = buf.getvalue()
+        try:
+            manifest = json.loads(raw.decode())
+        except (ValueError, AttributeError, TypeError):
+            Msg().err("Error: invalid manifest for:", imagerepo + ":" + tag)
+            return (None, 0, "", {})
+        digest = str(self._header(hdr.data, "docker-content-digest") or "")
+        if not digest:
+            digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+        media_type = str(self._header(hdr.data, "content-type") or "")
+        media_type = media_type.split(";")[0].strip()
+        if isinstance(manifest, dict) and manifest.get("mediaType"):
+            media_type = manifest["mediaType"]
+        return (digest, len(raw), media_type, manifest)
+
+    def get_image_config(self, imagerepo, config_digest):
+        """Fetch an image config blob, used for manifest list platforms"""
+        (dummy, remoterepo) = self._parse_imagerepo(imagerepo)
+        url = (self.registry_url + "/v2/" + remoterepo + "/blobs/" +
+               config_digest)
+        reqhdr = [
+            'Accept: application/vnd.docker.container.image.v1+json',
+            'Accept: application/vnd.oci.image.config.v1+json',
+        ]
+        (hdr, buf) = self._get_url(url, header=reqhdr)
+        if self.curl.get_status_code(hdr.data["X-ND-HTTPSTATUS"]) != 200:
+            Msg().err("Error: image config not found:", config_digest)
+            return {}
+        try:
+            config = json.loads(buf.getvalue().decode())
+        except (ValueError, AttributeError, TypeError):
+            return {}
+        return config if isinstance(config, dict) else {}
+
+    def push_manifest_list(self, imagerepo, tag, manifest_list):
+        """Push a locally stored manifest list to a registry v2"""
+        (imagerepo, remoterepo) = self._parse_imagerepo(imagerepo)
+        uploader = RegistryUploader(self.registry_url, self.v2_auth_token,
+                                    Config.conf['http_insecure'])
+        auth = uploader.auth_header(remoterepo)
+        if not auth:
+            Msg().out("Warning: pushing without registry authentication",
+                      l=Msg.WAR)
+        media_type = (manifest_list or {}).get("mediaType") or LIST_TYPE
+        Msg().out("Info: pushing manifest list:", imagerepo + ":" + tag,
+                  l=Msg.INF)
+        return uploader.put_manifest(remoterepo, tag, manifest_list, auth,
+                                     media_type=media_type)
 
     def get_tags(self, imagerepo):
         """List tags from a v2 or v1 repositories"""

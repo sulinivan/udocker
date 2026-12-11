@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 ========
@@ -20,7 +20,15 @@ limitations under the License.
 """
 import os
 import sys
-sys.path.append(os.path.dirname(os.path.abspath(sys.argv[0])) + '/../')
+
+# the program tree, whatever launched us (a ~/.local/bin symlink included);
+# child processes are spawned as "python -m udocker.maincmd" from any cwd
+PROGDIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.append(PROGDIR)
+PYTHONPATH = os.environ.get("PYTHONPATH", "")
+if PROGDIR not in PYTHONPATH.split(os.pathsep):
+    os.environ["PYTHONPATH"] = os.pathsep.join(
+        [path for path in (PROGDIR, PYTHONPATH) if path])
 
 # pylint: disable=wrong-import-position
 from udocker.msg import Msg

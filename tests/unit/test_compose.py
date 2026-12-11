@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -40,6 +41,23 @@ services:
     image: busybox:latest
     command: sleep 30
 """
+
+
+def create_cmd(name, image, project, service, number=1, labels=()):
+    """The create command line compose builds, compose labels included"""
+    return (["create", "--name=" + name] +
+            ["--label=" + item for item in labels] +
+            ["--label=com.docker.compose.project=" + project,
+             "--label=com.docker.compose.service=" + service,
+             "--label=com.docker.compose.container-number=" + str(number),
+             "--label=com.docker.compose.version=" +
+             compose.COMPOSE_VERSION,
+             image])
+
+
+def strip_hosts(command):
+    """A command without the generated compose service /etc/hosts entries"""
+    return [item for item in command if not item.startswith("--add-host=")]
 
 
 class FakeProcess(object):
@@ -177,6 +195,96 @@ class ComposeYamlTestCase(TestCase):
         self.assertEqual(data["script"], "line one\nline two\n")
         self.assertEqual(data["plain"], "a b\n")
 
+    def test_03a_anchors_and_merge(self):
+        """Test03a anchors, aliases and the << merge key"""
+        text = (
+            "x-defaults: &defaults\n"
+            "  image: alpine\n"
+            "  environment:\n"
+            "    - A=1\n"
+            "  labels:\n"
+            "    l1: v1\n"
+            "services:\n"
+            "  web:\n"
+            "    <<: *defaults\n"
+            "    environment:\n"
+            "      - B=2\n"
+            "  db:\n"
+            "    <<: *defaults\n"
+            "    image: busybox\n"
+        )
+        data = compose.YamlParser().parse(text)
+        self.assertEqual(data["x-defaults"]["image"], "alpine")
+        web = data["services"]["web"]
+        self.assertEqual(web["image"], "alpine")
+        self.assertEqual(web["environment"], ["B=2"])
+        self.assertEqual(dict(web["labels"]), {"l1": "v1"})
+        db = data["services"]["db"]
+        self.assertEqual(db["image"], "busybox")
+        self.assertEqual(db["environment"], ["A=1"])
+        with self.assertRaises(compose.YamlError):
+            compose.YamlParser().parse("a: *missing\n")
+
+    def test_03b_merge_order(self):
+        """Test03b explicit keys win over merge sources, earlier source wins"""
+        text = (
+            "a: &a {x: 1, y: 1}\n"
+            "b: &b {y: 2, z: 2}\n"
+            "merged:\n"
+            "  <<: [*a, *b]\n"
+            "  x: 9\n"
+        )
+        data = compose.YamlParser().parse(text)
+        self.assertEqual(dict(data["merged"]), {"x": 9, "y": 1, "z": 2})
+
+    def test_03c_scalar_anchors(self):
+        """Test03c anchors on scalars and sequence items, aliases in flows"""
+        text = (
+            "ports: &ports [8080, 8081]\n"
+            "copy: *ports\n"
+            "name: &n hello\n"
+            "same: *n\n"
+            "list:\n"
+            "  - &item {a: 1}\n"
+            "  - *item\n"
+        )
+        data = compose.YamlParser().parse(text)
+        self.assertEqual(data["copy"], [8080, 8081])
+        self.assertEqual(data["same"], "hello")
+        self.assertEqual(data["list"][1]["a"], 1)
+
+    def test_03d_block_scalars_kept(self):
+        """Test03d block scalars keep indentation, # and blank lines"""
+        text = (
+            "command: |\n"
+            "  sh -c 'echo one\n"
+            "  echo two'\n"
+            "hash: |\n"
+            "  # not a comment\n"
+            "folded: >\n"
+            "  first\n"
+            "  second\n"
+            "\n"
+            "  next\n"
+            "stripped: |-\n"
+            "  no newline\n"
+        )
+        data = compose.YamlParser().parse(text)
+        self.assertEqual(data["command"], "sh -c 'echo one\necho two'\n")
+        self.assertEqual(data["hash"], "# not a comment\n")
+        self.assertEqual(data["folded"], "first second\nnext\n")
+        self.assertEqual(data["stripped"], "no newline")
+
+    def test_03e_booleans(self):
+        """Test03e YAML booleans and their environment rendering"""
+        data = compose.YamlParser().parse("a: true\nb: false\nc: no\n")
+        self.assertIs(data["a"], True)
+        self.assertIs(data["b"], False)
+        self.assertEqual(data["c"], "no")
+        self.assertEqual(compose.parse_environment(
+            {"A": True, "B": False, "C": None, "D": 2}),
+            ["A=true", "B=false", "C=", "D=2"])
+
     def test_04_errors(self):
         """Test04 format errors carry the file and line number"""
         cases = [
@@ -268,9 +376,11 @@ class ComposeProjectTestCase(TestCase):
         self.assertEqual(web["depends_on"], ["db"])
         self.assertEqual(db["command"], ["sleep", "30"])
         self.assertIsNone(db["build"])
-        self.assertEqual(project.names(),
-                         OrderedDict([("web", "myproj_web_1"),
-                                      ("db", "myproj_db_1")]))
+        self.assertEqual(web["replicas"], 1)
+        self.assertEqual(project.container_name("web"), "myproj_web_1")
+        self.assertEqual(project.container_names("web"), ["myproj_web_1"])
+        self.assertEqual(project.container_names("web", 2),
+                         ["myproj_web_1", "myproj_web_2"])
 
     def test_09_arguments(self):
         """Test09 create, run and build command lines put options first"""
@@ -298,12 +408,12 @@ class ComposeProjectTestCase(TestCase):
                          ["build", "-t=myproj_app:latest", "--force",
                           context])
         self.assertEqual(compose.create_arguments(plan),
-                         ["create", "--name=myproj_app_1",
+                         ["create", "--name=myproj_app_1", "--label=x=y",
                           "myproj_app:latest"])
         self.assertEqual(args[:2], ["run", "-d"])
         self.assertIn("--env=A=1", args)
         self.assertIn("--env=B=2", args)
-        self.assertIn("--publish=8080:80", args)
+        self.assertIn("--publish=127.0.0.1:8080:80", args)
         self.assertNotIn("--publish=9000:90", args)
         self.assertIn("--volume=myproj_named:/var/lib", args)
         self.assertIn("--volume=%s:/cache" % os.path.join(self.base,
@@ -315,6 +425,154 @@ class ComposeProjectTestCase(TestCase):
         self.assertIn("--hostname=apphost", args)
         self.assertIn("--add-host=db:10.0.0.2", args)
         self.assertIn("--add-host=cache:10.0.0.3", args)
+
+    def test_09a_ports_bind_address(self):
+        """Test09a a compose bind address reaches the run command and config"""
+        self.assertEqual(compose.parse_ports(
+            ["127.0.0.1:8080:80", "8081:80", "9000:90/udp", "80",
+             "[::1]:8082:82"]),
+            ["127.0.0.1:8080:80", "8081:80", "80", "[::1]:8082:82"])
+        self.assertEqual(
+            [dict(entry) for entry in compose._config_ports(
+                ["127.0.0.1:8080:80", "8081:80", "[::1]:8082:82"])],
+            [{"mode": "ingress", "host_ip": "127.0.0.1", "target": 80,
+              "published": "8080", "protocol": "tcp"},
+             {"mode": "ingress", "target": 80, "published": "8081",
+              "protocol": "tcp"},
+             {"mode": "ingress", "host_ip": "::1", "target": 82,
+              "published": "8082", "protocol": "tcp"}])
+
+    def test_09g_ports_ranges(self):
+        """Test09g compose port ranges expand in order, IPv6 keeps brackets"""
+        text = (
+            "name: ranges\n"
+            "services:\n"
+            "  web:\n"
+            "    image: busybox:latest\n"
+            "    ports:\n"
+            '      - "8000-8002:8000-8002"\n'
+            '      - "[::1]:8082:82"\n'
+        )
+        path = write_compose(self.base, text)
+        project = compose.ComposeProject(path)
+        plan = project.plan("web")
+        self.assertEqual(plan["ports"],
+                         ["8000:8000", "8001:8001", "8002:8002",
+                          "[::1]:8082:82"])
+        args = compose.run_arguments(plan)
+        for mapping in plan["ports"]:
+            self.assertIn("--publish=" + mapping, args)
+
+    def test_09b_shm_size(self):
+        """Test09b shm_size reaches the run command and the config bytes"""
+        text = (
+            "name: myproj\n"
+            "services:\n"
+            "  app:\n"
+            "    image: busybox:latest\n"
+            "    shm_size: 64m\n"
+        )
+        path = write_compose(self.base, text)
+        project = compose.ComposeProject(path)
+        plan = project.plan("app")
+        self.assertEqual(plan["shm_size"], "67108864")
+        args = compose.run_arguments(plan)
+        self.assertIn("--shm-size=67108864", args)
+        model = compose.config_service(project, "app", plan)
+        self.assertEqual(model["shm_size"], "67108864")
+        bad = write_compose(self.base, (
+            "name: p\nservices:\n  a:\n    image: x\n"
+            "    shm_size: 12q\n"), "bad.yaml")
+        with self.assertRaises(compose.ComposeError):
+            compose.ComposeProject(bad).plan("a")
+
+    def test_09d_interpolation_operators(self):
+        """Test09d ${VAR:-x}, ${VAR-x}, ${VAR:+x}, ${VAR:?x} and $$"""
+        with patch.dict(os.environ, {"SETVAR": "val"}, clear=False):
+            os.environ.pop("MISSING", None)
+            self.assertEqual(compose.expand_env("${MISSING:-def}"), "def")
+            self.assertEqual(compose.expand_env("${SETVAR:-def}"), "val")
+            self.assertEqual(compose.expand_env("${MISSING-def}"), "def")
+            self.assertEqual(compose.expand_env("${MISSING:+alt}"), "")
+            self.assertEqual(compose.expand_env("${SETVAR:+alt}"), "alt")
+            self.assertEqual(compose.expand_env("$$lit"), "$lit")
+            self.assertEqual(compose.expand_env("${MISSING:-${SETVAR}}"),
+                             "val")
+            with self.assertRaises(compose.ComposeError) as caught:
+                compose.expand_env("${MISSING:?boom}")
+            self.assertIn("boom", str(caught.exception))
+
+    def test_09e_long_syntax(self):
+        """Test09e long-syntax ports, volumes and env_file entries"""
+        self.assertEqual(compose.parse_ports([
+            {"target": 80, "published": "8080", "host_ip": "127.0.0.1",
+             "protocol": "tcp", "mode": "ingress"},
+            {"target": 82, "published": "8082", "host_ip": "::1"},
+            {"target": 81}]), ["127.0.0.1:8080:80", "[::1]:8082:82", "81"])
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base)
+        os.makedirs(os.path.join(base, "data"))
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            volumes = compose.parse_volumes([
+                {"type": "bind", "source": "./data", "target": "/data",
+                 "read_only": True},
+                {"type": "volume", "source": "named", "target": "/named"},
+                {"type": "volume", "target": "/anon"},
+                {"type": "tmpfs", "target": "/scratch"}], base, "proj", {})
+            env = compose.parse_env_files(
+                [{"path": "./missing.env", "required": False}], base)
+        self.assertEqual(volumes,
+                         [os.path.join(base, "data") + ":/data:ro",
+                          "proj_named:/named", "/anon"])
+        self.assertEqual(env, [])
+        self.assertIn("tmpfs volume ignored", errors.getvalue())
+        with self.assertRaises(compose.ComposeError):
+            compose.parse_ports([{"published": "8080"}])
+
+    def test_09f_top_level_unsupported(self):
+        """Test09f include, secrets and configs are reported, not dropped"""
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            compose.ComposeFile().parse(
+                "services:\n  web:\n    image: x\n"
+                "secrets:\n  s: {file: ./s}\n"
+                "include: [other.yaml]\n", "t.yaml")
+        self.assertIn("secrets is not supported", errors.getvalue())
+        self.assertIn("include is not supported", errors.getvalue())
+
+    def test_09c_dns_aliases(self):
+        """Test09c service DNS: names, replica names and network aliases"""
+        text = (
+            "name: myproj\n"
+            "services:\n"
+            "  web:\n"
+            "    image: busybox:latest\n"
+            "    deploy: {replicas: 2}\n"
+            "  db:\n"
+            "    image: busybox:latest\n"
+            "    networks:\n"
+            "      default:\n"
+            "        aliases: [database, sql]\n"
+            "    extra_hosts: [\"db:10.0.0.2\"]\n"
+        )
+        path = write_compose(self.base, text)
+        project = compose.ComposeProject(path)
+        plan = project.plan("web")
+        self.assertEqual(project.host_aliases(),
+                         ["web:127.0.0.1", "myproj_web_1:127.0.0.1",
+                          "myproj_web_2:127.0.0.1", "db:127.0.0.1",
+                          "myproj_db_1:127.0.0.1", "database:127.0.0.1",
+                          "sql:127.0.0.1"])
+        args = compose.run_arguments(plan)
+        self.assertIn("--add-host=db:127.0.0.1", args)
+        self.assertIn("--add-host=database:127.0.0.1", args)
+        db_args = compose.run_arguments(project.plan("db"))
+        self.assertLess(db_args.index("--add-host=db:10.0.0.2"),
+                        db_args.index("--add-host=db:127.0.0.1"))
+        model = compose.config_service(project, "web", plan)
+        self.assertNotIn("extra_hosts", model)
+        self.assertNotIn("127.0.0.1", json.dumps(model) or "")
 
     def test_09_named_volumes(self):
         """Test09 named volumes: project prefix, name: and external:"""
@@ -467,14 +725,20 @@ class ComposeCommandTestCase(TestCase):
         self.addCleanup(shutil.rmtree, self.base)
         self.path = write_compose(self.base)
 
-    def run_compose(self, tail, fake=None):
-        """Run do_compose with a canned child and captured output"""
+    def run_compose(self, tail, fake=None, images=True):
+        """Run do_compose with a canned child and captured output
+
+        images=True pretends every image is already in the repository;
+        pass images=False to exercise the build/pull-on-missing path.
+        """
         fake = fake or FakeUdocker()
         cmdp = Mock()
         out = io.StringIO()
         errors = io.StringIO()
         argv = ["udocker", "compose"] + list(tail)
         with patch.object(compose.subprocess, "Popen", fake), \
+                patch.object(compose, "_image_present",
+                             return_value=images), \
                 patch.object(compose.sys, "argv", argv), \
                 contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(errors):
@@ -486,19 +750,24 @@ class ComposeCommandTestCase(TestCase):
         (status, out, errors, fake, cmdp) = self.run_compose(
             ["up", "-d", "-p", "Other", "--file=" + self.path])
         self.assertEqual(status, 0)
-        self.assertEqual(errors, "")
+        self.assertEqual(out, "")
+        self.assertIn(" Container other_db_1 Creating ", errors)
+        self.assertIn(" Container other_db_1 Created ", errors)
+        self.assertIn(" Container other_db_1 Started ", errors)
+        self.assertIn(" Container other_web_1 Started ", errors)
+        self.assertNotIn("Info:", errors)
         self.assertTrue(cmdp.consume_all.called)
         self.assertEqual(fake.calls[0][:4],
                          [sys.executable, "-m", "udocker.maincmd",
                           "--repo=" + Config.conf["topdir"]])
         commands = fake.commands()
         self.assertEqual(commands[0], ["ps", "-a", "--format=json"])
-        self.assertEqual(commands[1], ["create", "--name=other_db_1",
-                                       "busybox:latest"])
-        self.assertEqual(commands[2], ["run", "-d", "other_db_1",
-                                       "sleep", "30"])
-        self.assertEqual(commands[3], ["create", "--name=other_web_1",
-                                       "busybox:latest"])
+        self.assertEqual(commands[1], create_cmd(
+            "other_db_1", "busybox:latest", "other", "db"))
+        self.assertEqual(strip_hosts(commands[2]),
+                         ["run", "-d", "other_db_1", "sleep", "30"])
+        self.assertEqual(commands[3], create_cmd(
+            "other_web_1", "busybox:latest", "other", "web"))
         run_web = commands[4]
         self.assertEqual(run_web[:2], ["run", "-d"])
         self.assertIn("--env=A=1", run_web)
@@ -510,7 +779,7 @@ class ComposeCommandTestCase(TestCase):
         self.assertIn("--user=app", run_web)
         self.assertIn("--entrypoint=/bin/sh -c", run_web)
         self.assertEqual(run_web[-3:], ["other_web_1", "sleep", "60"])
-        self.assertIn("project other is up", out)
+        self.assertNotIn("is up", errors)
 
     def test_12_up_existing_container(self):
         """Test12 up starts an existing container without recreating it"""
@@ -521,16 +790,19 @@ class ComposeCommandTestCase(TestCase):
             ["up", "-d", "--file", self.path], fake)
         self.assertEqual(status, 0)
         commands = fake.commands()
-        self.assertNotIn(["create", "--name=myproj_db_1",
-                          "busybox:latest"], commands)
-        self.assertIn(["run", "-d", "myproj_db_1", "sleep", "30"], commands)
+        self.assertFalse([command for command in commands
+                          if command[0] == "create" and
+                          command[1] == "--name=myproj_db_1"])
+        stripped = [strip_hosts(command) for command in commands]
+        self.assertIn(["run", "-d", "myproj_db_1", "sleep", "30"], stripped)
         containers[0]["status"] = "running"
         fake = FakeUdocker(containers=containers)
         (status, dummy, dummy2, fake, dummy3) = self.run_compose(
             ["up", "-d", "--file", self.path], fake)
         self.assertEqual(status, 0)
         self.assertNotIn(["run", "-d", "myproj_db_1", "sleep", "30"],
-                         fake.commands())
+                         [strip_hosts(command)
+                          for command in fake.commands()])
 
     def test_13_up_build_and_force_recreate(self):
         """Test13 up --build builds first and --force-recreate removes"""
@@ -547,16 +819,19 @@ class ComposeCommandTestCase(TestCase):
             ["up", "-d", "--build", "--force-recreate",
              "--file=" + path], fake)
         self.assertEqual(status, 0)
-        self.assertEqual(errors, "")
+        self.assertIn(" Image myproj_app:latest Building ", errors)
+        self.assertIn(" Image myproj_app:latest Built ", errors)
+        self.assertIn(" Container myproj_app_1 Recreated ", errors)
         commands = fake.commands()
         self.assertEqual(commands[0],
                          ["build", "-t=myproj_app:latest", "--force",
                           os.path.join(self.base, "app")])
         self.assertEqual(commands[1], ["ps", "-a", "--format=json"])
         self.assertEqual(commands[2], ["rm", "-f", "myproj_app_1"])
-        self.assertEqual(commands[3], ["create", "--name=myproj_app_1",
-                                       "myproj_app:latest"])
-        self.assertEqual(commands[4], ["run", "-d", "myproj_app_1"])
+        self.assertEqual(commands[3], create_cmd(
+            "myproj_app_1", "myproj_app:latest", "myproj", "app"))
+        self.assertEqual(strip_hosts(commands[4]),
+                         ["run", "-d", "myproj_app_1"])
 
     def test_14_up_attached_interrupt(self):
         """Test14 up without -d follows logs and stops on KeyboardInterrupt"""
@@ -600,7 +875,7 @@ class ComposeCommandTestCase(TestCase):
         ]
         fake = FakeUdocker(containers=containers, failing=("rmi",))
         (status, dummy, errors, fake, dummy2) = self.run_compose(
-            ["down", "--remove-orphans", "--rmi",
+            ["down", "--remove-orphans", "--rmi=all",
              "--file=" + self.path], fake)
         self.assertEqual(status, 0)
         commands = fake.commands()
@@ -608,6 +883,39 @@ class ComposeCommandTestCase(TestCase):
         images = [command[1] for command in commands if command[0] == "rmi"]
         self.assertEqual(images, ["busybox:latest", "busybox:latest"])
         self.assertIn("cannot remove image", errors)
+
+        fake = FakeUdocker(containers=containers)
+        (status, dummy, errors, fake, dummy2) = self.run_compose(
+            ["down", "--rmi=local", "--file=" + self.path], fake)
+        self.assertEqual(status, 0, errors)
+        self.assertFalse([command for command in fake.commands()
+                          if command[0] == "rmi"])
+
+        (status, dummy, errors, dummy2, dummy3) = self.run_compose(
+            ["down", "--rmi=bogus", "--file=" + self.path])
+        self.assertEqual(status, 1)
+        self.assertIn("invalid --rmi value", errors)
+
+    def test_16a_orphans_by_labels(self):
+        """Test16a orphan detection uses compose labels, not name prefixes"""
+        project = compose.ComposeProject(self.path)
+        index = {
+            "myproj_web_1": {
+                "name": "myproj_web_1",
+                "Labels": "com.docker.compose.project=myproj,"
+                          "com.docker.compose.service=web"},
+            "myproj_old_1": {
+                "name": "myproj_old_1",
+                "Labels": "com.docker.compose.project=myproj,"
+                          "com.docker.compose.service=old"},
+            "myproj_prod_web_1": {
+                "name": "myproj_prod_web_1",
+                "Labels": "com.docker.compose.project=myproj_prod,"
+                          "com.docker.compose.service=web"},
+            "myproj_legacy_1": {"name": "myproj_legacy_1"},
+        }
+        self.assertEqual(compose.orphan_names(project, index),
+                         ["myproj_legacy_1", "myproj_old_1"])
 
     def test_17_ps(self):
         """Test17 ps prints the project containers as a table"""
@@ -643,16 +951,16 @@ class ComposeCommandTestCase(TestCase):
             ["logs", "--file=" + self.path], fake)
         self.assertEqual(status, 0)
         commands = fake.commands()
-        self.assertEqual(len(commands), 2)
-        self.assertEqual(commands[0], ["logs", "myproj_web_1"])
-        self.assertEqual(commands[1], ["logs", "myproj_db_1"])
+        self.assertEqual(commands[0], ["ps", "-a", "--format=json"])
+        self.assertEqual(commands[1], ["logs", "myproj_web_1"])
+        self.assertEqual(commands[2], ["logs", "myproj_db_1"])
         self.assertIn("web line", out)
         self.assertIn("db line", out)
         fake = FakeUdocker(logs={"myproj_db_1": "db line\n"})
         (status, out, dummy, fake, dummy2) = self.run_compose(
             ["logs", "--tail=3", "db", "--file=" + self.path], fake)
         self.assertEqual(status, 0)
-        self.assertEqual(fake.commands()[0],
+        self.assertEqual(fake.commands()[1],
                          ["logs", "--tail=3", "myproj_db_1"])
         self.assertIn("db line", out)
 
@@ -664,8 +972,9 @@ class ComposeCommandTestCase(TestCase):
             ["logs", "-f", "--file=" + self.path], fake)
         self.assertEqual(status, 0)
         commands = fake.commands()
-        self.assertEqual(len(commands), 2)
-        for command in commands:
+        self.assertEqual(commands[0], ["ps", "-a", "--format=json"])
+        self.assertEqual(len(commands), 3)
+        for command in commands[1:]:
             self.assertEqual(command[:2], ["logs", "-f"])
         self.assertIn("follow web", out)
         self.assertIn("follow db", out)
@@ -679,11 +988,26 @@ class ComposeCommandTestCase(TestCase):
         self.assertEqual(data["name"], "myproj")
         self.assertEqual(sorted(data["services"]), ["db", "web"])
         web = data["services"]["web"]
-        self.assertEqual(web["container_name"], "myproj_web_1")
+        self.assertEqual(web["image"], "busybox:latest")
         self.assertEqual(web["command"], ["sleep", "60"])
-        self.assertEqual(web["environment"], ["A=1", "B=two"])
+        self.assertEqual(web["environment"], {"A": "1", "B": "two"})
         self.assertEqual(web["volumes"],
-                         [os.path.join(self.base, "data") + ":/data"])
+                         [{"type": "bind",
+                           "source": os.path.join(self.base, "data"),
+                           "target": "/data",
+                           "bind": {}}])
+        self.assertEqual(web["ports"],
+                         [{"mode": "ingress", "target": 80,
+                           "published": "8080", "protocol": "tcp"}])
+        self.assertEqual(web["working_dir"], "/app")
+        self.assertEqual(web["user"], "app")
+        self.assertEqual(web["networks"], {"default": None})
+        self.assertEqual(web["depends_on"],
+                         {"db": {"condition": "service_started",
+                                 "required": True}})
+        self.assertNotIn("container_name", web)
+        self.assertEqual(data["networks"],
+                         {"default": {"name": "myproj_default"}})
 
     def test_21_usage_errors(self):
         """Test21 unknown commands and options fail with a message"""
@@ -809,7 +1133,8 @@ class ComposeCommandTestCase(TestCase):
         (status, out, errors, fake, cmdp) = self.run_compose(
             ["up", "-d", "--file=" + path], fake)
         self.assertEqual(status, 0)
-        self.assertIn("waiting for dep_db_1", out)
+        self.assertIn(" Container dep_db_1 Waiting ", errors)
+        self.assertIn(" Container dep_db_1 Healthy ", errors)
         inspects = [call for call in fake.commands()
                     if call and call[0] == "inspect"]
         self.assertTrue(inspects)
@@ -854,7 +1179,8 @@ class ComposeCommandTestCase(TestCase):
         (status, out, errors, fake, cmdp) = self.run_compose(
             ["up", "-d", "--wait", "--file=" + path], fake)
         self.assertEqual(status, 0)
-        self.assertIn("project waitproj is up", out)
+        self.assertIn(" Container waitproj_app_1 Waiting ", errors)
+        self.assertIn(" Container waitproj_app_1 Healthy ", errors)
     def test_24_option_surface(self):
         """Test24 every docker compose option of the census is recognized"""
         total = sum(len(table) for table in compose.DOCKER_OPTIONS.values())
@@ -886,9 +1212,9 @@ class ComposeCommandTestCase(TestCase):
         data = json.loads(out)
         self.assertEqual(data["name"], "renamed")
         environment = data["services"]["web"]["environment"]
-        self.assertIn("C=3", environment)
-        self.assertIn("A=override", environment)
-        self.assertIn("B=two", environment)
+        self.assertEqual(environment["C"], "3")
+        self.assertEqual(environment["A"], "override")
+        self.assertEqual(environment["B"], "two")
 
     def test_26_profiles_and_project_directory(self):
         """Test26 --profile filters services, --project-directory sets paths"""
@@ -918,7 +1244,10 @@ class ComposeCommandTestCase(TestCase):
         self.assertEqual(status, 0)
         data = json.loads(out)
         self.assertEqual(data["services"]["app"]["volumes"],
-                         [os.path.join(alt, "data") + ":/data"])
+                         [{"type": "bind",
+                           "source": os.path.join(alt, "data"),
+                           "target": "/data",
+                           "bind": {}}])
 
     def test_27_dry_run(self):
         """Test27 --dry-run prints the command and runs no child process"""
@@ -938,12 +1267,15 @@ class ComposeCommandTestCase(TestCase):
         self.assertIn("--privileged", errors)
         (status, dummy, errors, dummy2, dummy3) = self.run_compose(
             ["up", "--scale", "web=2", "--file=" + self.path])
+        self.assertEqual(status, 0)
+        (status, dummy, errors, dummy2, dummy3) = self.run_compose(
+            ["up", "--scale", "bogus=2", "--file=" + self.path])
         self.assertEqual(status, 1)
-        self.assertIn("not applicable to rootless udocker", errors)
-        self.assertIn("multi-replica", errors)
-        (status, dummy, errors, dummy2, dummy3) = self.run_compose(["scale"])
+        self.assertIn("no such service: bogus", errors)
+        (status, dummy, errors, dummy2, dummy3) = self.run_compose(
+            ["scale", "web=x", "--file=" + self.path])
         self.assertEqual(status, 1)
-        self.assertIn("not applicable to rootless udocker", errors)
+        self.assertIn("invalid scale value", errors)
         (status, dummy, errors, dummy2, dummy3) = self.run_compose(
             ["up", "--abort-on-container-exit", "--file=" + self.path])
         self.assertEqual(status, 1)
@@ -964,7 +1296,7 @@ class ComposeCommandTestCase(TestCase):
             ["ps", "--file=" + self.path], fake)
         self.assertEqual(status, 0)
         self.assertIn("myproj_web_1", out)
-        self.assertIn("myproj_old_1", out)
+        self.assertNotIn("myproj_old_1", out)
         self.assertNotIn("myproj_db_1", out)
         (status, out, dummy, dummy2, dummy3) = self.run_compose(
             ["ps", "-a", "--status", "exited", "--file=" + self.path], fake)
@@ -972,16 +1304,19 @@ class ComposeCommandTestCase(TestCase):
         self.assertNotIn("myproj_web_1", out)
         (status, out, dummy, dummy2, dummy3) = self.run_compose(
             ["ps", "-q", "--file=" + self.path], fake)
-        self.assertEqual(sorted(out.split()),
-                         ["myproj_old_1", "myproj_web_1"])
+        self.assertEqual(out.split(), ["myproj_web_1"])
         (status, out, dummy, dummy2, dummy3) = self.run_compose(
             ["ps", "--services", "--file=" + self.path], fake)
-        self.assertEqual(out.split(), ["old", "web"])
+        self.assertEqual(out.split(), ["web"])
+        (status, out, dummy, dummy2, dummy3) = self.run_compose(
+            ["ps", "--orphans", "--file=" + self.path], fake)
+        self.assertIn("myproj_old_1", out)
+        self.assertIn("old", out)
         (status, out, dummy, dummy2, dummy3) = self.run_compose(
             ["ps", "--format", "json", "--file=" + self.path], fake)
         data = json.loads(out)
         self.assertEqual(sorted(row["Name"] for row in data),
-                         ["myproj_old_1", "myproj_web_1"])
+                         ["myproj_web_1"])
 
     def test_30_down_timeout_and_services(self):
         """Test30 down -t sets the stop timeout and honours services"""
@@ -1058,6 +1393,10 @@ class ComposeCommandTestCase(TestCase):
         self.assertIn("--env=A=1", command)
         self.assertIn("--volume=/tmp/x:/y", command)
         self.assertIn("--publish=8080:80", command)
+        self.assertIn("--add-host=web:127.0.0.1", command)
+        oneoff = [item for item in command if item.startswith("--name=")][0]
+        self.assertIn("--add-host=%s:127.0.0.1" % oneoff.split("=", 1)[1],
+                      command)
         self.assertEqual(command[-4:], ["busybox:latest", "sh", "-c",
                                         "echo hi"])
 
@@ -1126,11 +1465,10 @@ class ComposeCommandTestCase(TestCase):
             ["events", "--json", "--since", "1h", "--until", "1s",
              "--file=" + self.path], fake)
         self.assertEqual(status, 0, errors)
-        self.assertEqual(fake.commands()[0],
+        self.assertEqual(fake.commands()[1],
                          ["events", "--since=1h", "--until=1s",
                           "--format=json",
-                          "--filter=container=myproj_web_1",
-                          "--filter=container=myproj_db_1"])
+                          "--filter=container=myproj_web_1,myproj_db_1"])
         (status, out, errors, fake, dummy2) = self.run_compose(
             ["images", "--file=" + self.path], fake)
         self.assertEqual(status, 0)
@@ -1241,6 +1579,39 @@ class ComposeCommandTestCase(TestCase):
         self.assertEqual(json.loads(out)["services"]["app"]["image"],
                          "busybox:${PROBE_TAG}")
 
+    def test_41a_config_dialect(self):
+        """Test41a config prints anchors, dollars, block scalars and x- keys"""
+        text = (
+            "x-defaults: {z: 1, a: 2}\n"
+            "name: cfg\n"
+            "services:\n"
+            "  app:\n"
+            "    image: alpine\n"
+            "    environment: [A=$$lit, B=${MISSING:-def}]\n"
+            "    command: |\n"
+            "      sh -c 'echo one\n"
+            "      echo two'\n"
+            "    ports:\n"
+            "      - target: 81\n"
+        )
+        path = write_compose(self.base, text, "dialect.yaml")
+        os.environ.pop("MISSING", None)
+        (status, out, errors, dummy, dummy2) = self.run_compose(
+            ["config", "--file=" + path])
+        self.assertEqual(status, 0, errors)
+        self.assertIn("  A: $$lit", out)
+        self.assertIn("  B: def", out)
+        self.assertIn("    command:\n      - sh\n      - -c\n"
+                      "      - |-\n        echo one\n        echo two", out)
+        self.assertIn("      - mode: ingress\n        target: 81\n"
+                      "        protocol: tcp", out)
+        self.assertIn("x-defaults:\n  a: 2\n  z: 1", out)
+        (status, out, dummy, dummy2, dummy3) = self.run_compose(
+            ["config", "--no-interpolate", "--file=" + path])
+        self.assertEqual(status, 0)
+        self.assertIn("  A: $$lit", out)
+        self.assertIn("${MISSING:-def}", out)
+
     def test_42_no_env_resolution_and_paths(self):
         """Test42 --no-env-resolution and --no-path-resolution keep values"""
         with open(os.path.join(self.base, "service.env"), "w") as filep:
@@ -1258,8 +1629,10 @@ class ComposeCommandTestCase(TestCase):
              "--format=json", "--file=" + path])
         self.assertEqual(status, 0)
         plan = json.loads(out)["services"]["app"]
-        self.assertEqual(plan["environment"], ["A=1"])
-        self.assertEqual(plan["volumes"], ["./data:/data"])
+        self.assertEqual(plan["environment"], {"A": "1"})
+        self.assertEqual(plan["volumes"],
+                         [{"type": "bind", "source": "./data",
+                           "target": "/data", "bind": {}}])
 
     def test_43_up_attach_filter(self):
         """Test43 up --attach limits the followed logs"""
@@ -1319,7 +1692,7 @@ class ComposeCommandTestCase(TestCase):
             ["logs", "--since", "1h", "--until", "1s", "--timestamps",
              "web", "--file=" + self.path], fake)
         self.assertEqual(status, 0, errors)
-        self.assertEqual(fake.commands()[0],
+        self.assertEqual(fake.commands()[1],
                          ["logs", "--since=1h", "--until=1s",
                           "--timestamps", "myproj_web_1"])
 
@@ -1330,6 +1703,727 @@ class ComposeCommandTestCase(TestCase):
                 ["up", "--timestamps", "--file=" + self.path])
         self.assertEqual(status, 0, errors)
         self.assertEqual(mock_logs.call_args[1]["extra"], ["--timestamps"])
+
+    def test_48_scale_up_and_down(self):
+        """Test48 up --scale creates the replicas and removes the extras"""
+        fake = FakeUdocker()
+        (status, dummy, errors, fake, dummy2) = self.run_compose(
+            ["up", "-d", "--scale", "web=3", "--file=" + self.path], fake)
+        self.assertEqual(status, 0, errors)
+        creates = [command[1] for command in fake.commands()
+                   if command[0] == "create"]
+        self.assertEqual(creates, ["--name=myproj_db_1",
+                                   "--name=myproj_web_1",
+                                   "--name=myproj_web_2",
+                                   "--name=myproj_web_3"])
+        runs = [[item for item in command if not item.startswith("-")][1]
+                for command in fake.commands() if command[0] == "run"]
+        self.assertEqual(runs, ["myproj_db_1", "myproj_web_1",
+                                "myproj_web_2", "myproj_web_3"])
+        containers = [{"name": "myproj_web_%d" % index, "status": "running",
+                       "image": "busybox:latest"} for index in (1, 2, 3)]
+        fake = FakeUdocker(containers=containers)
+        (status, dummy, errors, fake, dummy2) = self.run_compose(
+            ["up", "-d", "--scale", "web=1", "--file=" + self.path], fake)
+        self.assertEqual(status, 0, errors)
+        commands = fake.commands()
+        self.assertIn(["stop", "myproj_web_3"], commands)
+        self.assertIn(["rm", "-f", "myproj_web_3"], commands)
+        self.assertIn(["stop", "myproj_web_2"], commands)
+        self.assertIn(["rm", "-f", "myproj_web_2"], commands)
+        self.assertNotIn(["rm", "-f", "myproj_web_1"], commands)
+
+    def test_49_scale_command(self):
+        """Test49 compose scale starts replicas and stops the zero ones"""
+        containers = [{"name": "myproj_db_1", "status": "running",
+                       "image": "busybox:latest"},
+                      {"name": "myproj_web_1", "status": "running",
+                       "image": "busybox:latest"}]
+        fake = FakeUdocker(containers=containers)
+        (status, dummy, errors, fake, dummy2) = self.run_compose(
+            ["scale", "web=2", "db=0", "--file=" + self.path], fake)
+        self.assertEqual(status, 0, errors)
+        commands = fake.commands()
+        self.assertIn(create_cmd("myproj_web_2", "busybox:latest",
+                                 "myproj", "web", 2), commands)
+        runs = [[item for item in command if not item.startswith("-")][1]
+                for command in commands if command[0] == "run"]
+        self.assertIn("myproj_web_2", runs)
+        self.assertNotIn("myproj_web_1", runs)
+        self.assertIn(["stop", "myproj_db_1"], commands)
+        self.assertIn(["rm", "-f", "myproj_db_1"], commands)
+
+    def test_50_deploy_replicas(self):
+        """Test50 deploy.replicas runs several containers per service"""
+        text = ("name: rp\n"
+                "services:\n"
+                "  worker:\n"
+                "    image: busybox:latest\n"
+                "    command: sleep 60\n"
+                "    deploy:\n"
+                "      replicas: 2\n")
+        path = write_compose(self.base, text, "replicas.yaml")
+        project = compose.ComposeProject(path)
+        self.assertEqual(project.replicas("worker"), 2)
+        self.assertEqual(project.container_names("worker"),
+                         ["rp_worker_1", "rp_worker_2"])
+        fake = FakeUdocker()
+        (status, dummy, errors, fake, dummy2) = self.run_compose(
+            ["up", "-d", "--file=" + path], fake)
+        self.assertEqual(status, 0, errors)
+        creates = [command[1] for command in fake.commands()
+                   if command[0] == "create"]
+        self.assertEqual(creates, ["--name=rp_worker_1",
+                                   "--name=rp_worker_2"])
+        (status, out, errors, dummy2, dummy3) = self.run_compose(
+            ["config", "--format=json", "--file=" + path])
+        self.assertEqual(json.loads(out)["services"]["worker"]["deploy"],
+                         {"replicas": 2})
+        text = ("name: rp\n"
+                "services:\n"
+                "  fixed:\n"
+                "    image: busybox:latest\n"
+                "    container_name: fixed-one\n"
+                "    deploy:\n"
+                "      replicas: 3\n")
+        path = write_compose(self.base, text, "fixedrep.yaml")
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            project = compose.ComposeProject(path)
+            self.assertEqual(project.replicas("fixed"), 1)
+            self.assertEqual(project.container_names("fixed"), ["fixed-one"])
+        self.assertIn("deploy.replicas is ignored", errors.getvalue())
+
+    def test_51_profiles_environment_and_errors(self):
+        """Test51 COMPOSE_PROFILES enables profiles, disabled service errors"""
+        text = ("name: pj\n"
+                "services:\n"
+                "  app:\n"
+                "    image: busybox:latest\n"
+                "  debug:\n"
+                "    image: busybox:latest\n"
+                "    profiles: [debug]\n")
+        path = write_compose(self.base, text, "prof.yaml")
+        with patch.dict(os.environ, {"COMPOSE_PROFILES": "debug"}):
+            fake = FakeUdocker()
+            (status, dummy, errors, fake, dummy2) = self.run_compose(
+                ["up", "-d", "--file=" + path], fake)
+        self.assertEqual(status, 0, errors)
+        names = [command[1] for command in fake.commands()
+                 if command[0] == "create"]
+        self.assertEqual(names, ["--name=pj_app_1", "--name=pj_debug_1"])
+        (status, dummy, errors, dummy2, dummy3) = self.run_compose(
+            ["up", "-d", "debug", "--file=" + path])
+        self.assertEqual(status, 1)
+        self.assertIn("disabled by its profiles", errors)
+
+    def test_52_index_and_replica_queries(self):
+        """Test52 --index, logs and ps see every replica of a service"""
+        containers = [{"name": "myproj_web_%d" % index, "status": "running",
+                       "image": "busybox:latest"} for index in (1, 2, 3)]
+        containers.append({"name": "myproj_db_1", "status": "exited",
+                           "image": "busybox:latest"})
+        fake = FakeUdocker(containers=containers,
+                           logs={"myproj_web_1": "one\n",
+                                 "myproj_web_2": "two\n",
+                                 "myproj_web_3": "three\n"})
+        (status, out, errors, fake, dummy) = self.run_compose(
+            ["logs", "web", "--file=" + self.path], fake)
+        self.assertEqual(status, 0, errors)
+        self.assertEqual([command[-1] for command in fake.commands()[1:]],
+                         ["myproj_web_1", "myproj_web_2", "myproj_web_3"])
+        self.assertIn("three", out)
+        fake = FakeUdocker(containers=containers)
+        (status, dummy, errors, fake, dummy) = self.run_compose(
+            ["logs", "--index=2", "web", "--file=" + self.path], fake)
+        self.assertEqual([command[-1] for command in fake.commands()[1:]],
+                         ["myproj_web_2"])
+        fake = FakeUdocker(containers=containers)
+        (status, out, errors, fake, dummy) = self.run_compose(
+            ["ps", "--all", "--file=" + self.path], fake)
+        self.assertIn("myproj_web_3", out)
+        self.assertIn("web", out)
+        (status, out, errors, fake, dummy) = self.run_compose(
+            ["ps", "--services", "--file=" + self.path], fake)
+        self.assertEqual(out.split(), ["web"])
+        fake = FakeUdocker(containers=containers)
+        (status, dummy, errors, fake, dummy) = self.run_compose(
+            ["--file=" + self.path, "exec", "--index=3", "web", "true"],
+            fake)
+        self.assertEqual(status, 0, errors)
+        self.assertEqual(fake.commands()[0][-2:], ["myproj_web_3", "true"])
+        fake = FakeUdocker(containers=containers)
+        (status, dummy, errors, fake, dummy) = self.run_compose(
+            ["port", "--index=2", "web", "80", "--file=" + self.path], fake)
+        self.assertEqual(fake.commands()[0],
+                         ["port", "myproj_web_2", "80"])
+        fake = FakeUdocker(containers=containers)
+        (status, dummy, errors, fake, dummy) = self.run_compose(
+            ["down", "--file=" + self.path], fake)
+        self.assertEqual(status, 0, errors)
+        commands = fake.commands()
+        self.assertIn(["rm", "-f", "myproj_web_3"], commands)
+        self.assertIn(["rm", "-f", "myproj_db_1"], commands)
+
+    def test_53_scale_validation(self):
+        """Test53 scale rejects unknown services and fixed container names"""
+        text = ("name: vp\n"
+                "services:\n"
+                "  fixed:\n"
+                "    image: busybox:latest\n"
+                "    container_name: my-fixed\n")
+        path = write_compose(self.base, text, "fixed.yaml")
+        (status, dummy, errors, dummy2, dummy3) = self.run_compose(
+            ["scale", "fixed=2", "--file=" + path])
+        self.assertEqual(status, 1)
+        self.assertIn("container_name and cannot be scaled", errors)
+        (status, dummy, errors, dummy2, dummy3) = self.run_compose(
+            ["scale", "ghost=1", "--file=" + path])
+        self.assertEqual(status, 1)
+        self.assertIn("no such service: ghost", errors)
+        (status, dummy, errors, dummy2, dummy3) = self.run_compose(
+            ["scale", "--file=" + path])
+        self.assertEqual(status, 1)
+        self.assertIn("SERVICE=NUM", errors)
+
+
+    def test_54_read_only_service(self):
+        """Test54 read_only reaches the run command line of a service"""
+        text = ("name: roproj\n"
+                "services:\n"
+                "  web:\n"
+                "    image: busybox:latest\n"
+                "    read_only: true\n"
+                "    cap_drop: [ALL, chown]\n"
+                "    security_opt: [\"no-new-privileges:true\"]\n"
+                "    ipc: host\n"
+                "    pid: private\n"
+                "    runtime: runc\n"
+                "    cpu_quota: 50000\n"
+                "    cpu_period: 100000\n"
+                "    command: true\n"
+                "  worker:\n"
+                "    image: busybox:latest\n"
+                "    read_only: \"false\"\n")
+        path = write_compose(self.base, text, "ro.yaml")
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            project = compose.ComposeProject(path)
+            read_only = project.plan("web")
+            writable = project.plan("worker")
+        self.assertNotIn("unsupported key ignored: read_only",
+                         errors.getvalue())
+        self.assertTrue(read_only["read_only"])
+        self.assertFalse(writable["read_only"])
+        args = compose.run_arguments(read_only)
+        self.assertIn("--read-only", args)
+        self.assertIn("--cap-drop=ALL", args)
+        self.assertIn("--cap-drop=chown", args)
+        self.assertIn("--security-opt=no-new-privileges:true", args)
+        self.assertIn("--ipc=host", args)
+        self.assertIn("--pid=private", args)
+        self.assertIn("--runtime=runc", args)
+        self.assertIn("--cpu-quota=50000", args)
+        self.assertIn("--cpu-period=100000", args)
+        self.assertNotIn("--read-only", compose.run_arguments(writable))
+
+    def test_55_watch_rules(self):
+        """Test55 develop.watch rules are parsed and validated"""
+        text = ("services:\n"
+                "  web:\n"
+                "    image: busybox:latest\n"
+                "    develop:\n"
+                "      watch:\n"
+                "        - action: sync\n"
+                "          path: ./src\n"
+                "          target: /app\n"
+                "          ignore: [node_modules/, \"*.log\"]\n"
+                "        - action: rebuild\n"
+                "          path: Dockerfile\n"
+                "        - path: ./static\n"
+                "          target: /srv\n"
+                "          initial_sync: false\n")
+        path = write_compose(self.base, text, "watch.yaml")
+        project = compose.ComposeProject(path)
+        rules = project.plan("web")["develop"]
+        self.assertEqual(len(rules), 3)
+        self.assertEqual(rules[0]["action"], "sync")
+        self.assertEqual(rules[0]["target"], "/app")
+        self.assertEqual(rules[0]["ignore"], ["node_modules/", "*.log"])
+        self.assertTrue(rules[0]["initial_sync"])
+        self.assertTrue(os.path.isabs(rules[0]["path"]))
+        self.assertTrue(rules[0]["path"].endswith("src"))
+        self.assertEqual(rules[1]["action"], "rebuild")
+        self.assertEqual(rules[1]["target"], "/")
+        self.assertEqual(rules[2]["action"], "sync")
+        self.assertFalse(rules[2]["initial_sync"])
+        with self.assertRaises(compose.ComposeError):
+            compose.parse_watch({"watch": [{"action": "bogus",
+                                            "path": "./x"}]}, self.base)
+        with self.assertRaises(compose.ComposeError):
+            compose.parse_watch({"watch": [{"action": "sync",
+                                            "path": "./x"}]}, self.base)
+        with self.assertRaises(compose.ComposeError):
+            compose.parse_watch({"watch": [{"action": "sync",
+                                            "path": "./x",
+                                            "target": "rel"}]}, self.base)
+        with self.assertRaises(compose.ComposeError):
+            compose.parse_watch({"watch": "nope"}, self.base)
+        self.assertEqual(compose.parse_watch(None, self.base), [])
+
+    def test_56_watch_sync(self):
+        """Test56 watch detects changes and syncs them into the root"""
+        source = os.path.join(self.base, "src")
+        os.makedirs(os.path.join(source, "nested"))
+        os.makedirs(os.path.join(source, "node_modules"))
+        with open(os.path.join(source, "a.txt"), "w") as handle:
+            handle.write("one")
+        with open(os.path.join(source, "nested", "b.txt"), "w") as handle:
+            handle.write("two")
+        with open(os.path.join(source, "node_modules", "c.txt"),
+                  "w") as handle:
+            handle.write("no")
+        rule = {"action": "sync", "path": source, "target": "/app",
+                "ignore": ["node_modules/"], "initial_sync": True}
+        (changed, removed, snapshot) = compose._watch_changes(rule, {})
+        self.assertEqual(sorted(changed), ["a.txt", "nested/b.txt"])
+        self.assertEqual(removed, [])
+        with open(os.path.join(source, "a.txt"), "w") as handle:
+            handle.write("one two")
+        os.remove(os.path.join(source, "nested", "b.txt"))
+        (changed, removed, current) = compose._watch_changes(rule, snapshot)
+        self.assertEqual(changed, ["a.txt"])
+        self.assertEqual(removed, ["nested/b.txt"])
+        repo = os.path.join(self.base, "repo")
+        root = os.path.join(repo, "containers", "myproj_web_1", "ROOT")
+        os.makedirs(root)
+        old = Config.conf.get("topdir")
+        Config.conf["topdir"] = repo
+        try:
+            compose._watch_sync("myproj_web_1", rule, changed, removed)
+            target = os.path.join(root, "app")
+            with open(os.path.join(target, "a.txt")) as handle:
+                self.assertEqual(handle.read(), "one two")
+            self.assertFalse(os.path.exists(os.path.join(target, "nested",
+                                                         "b.txt")))
+            compose._watch_sync("myproj_web_1", rule, [], ["a.txt"])
+            self.assertFalse(os.path.exists(os.path.join(target, "a.txt")))
+            with self.assertRaises(compose.ComposeError):
+                compose._watch_sync("missing", rule, [], [])
+            with self.assertRaises(compose.ComposeError):
+                compose._watch_target(root, "../escape")
+        finally:
+            Config.conf["topdir"] = old
+
+
+    def test_57_anonymous_volumes_and_oneoff_names(self):
+        """Test57 anonymous volumes and compose run container names"""
+        text = ("name: myproj\n"
+                "services:\n"
+                "  web:\n"
+                "    image: busybox:latest\n"
+                "    volumes:\n"
+                "      - /data\n"
+                "      - /logs:ro\n"
+                "      - ./src:/src\n"
+                "      - cache:/cache\n"
+                "volumes:\n"
+                "  cache: {}\n")
+        path = write_compose(self.base, text, "anon.yaml")
+        project = compose.ComposeProject(path)
+        volumes = project.plan("web")["volumes"]
+        self.assertEqual(volumes[0], "/data")
+        self.assertEqual(volumes[1], "/logs:ro")
+        self.assertEqual(volumes[2],
+                         os.path.join(self.base, "src") + ":/src")
+        self.assertEqual(volumes[3], "myproj_cache:/cache")
+        name = compose.oneoff_name("myproj", "web")
+        self.assertTrue(name.startswith("myproj_web_run_"))
+        self.assertEqual(len(name.rsplit("_", 1)[1]), 8)
+        self.assertNotEqual(name, compose.oneoff_name("myproj", "web"))
+
+
+    def test_58_config_model(self):
+        """Test58 config prints docker's normalized model"""
+        text = ("name: cfg\n"
+                "services:\n"
+                "  app:\n"
+                "    build: ./ctx\n"
+                "    networks: [front, back]\n"
+                "    mem_limit: 64m\n"
+                "    healthcheck:\n"
+                "      test: curl -f localhost\n"
+                "      interval: 1m30s\n"
+                "    stop_grace_period: 10s\n"
+                "    volumes:\n"
+                "      - ext:/data\n"
+                "      - /anon\n"
+                "    ports: [\"8080:80\"]\n"
+                "networks:\n"
+                "  back: {name: custom_back}\n"
+                "  front: {}\n"
+                "volumes:\n"
+                "  ext:\n"
+                "    external: true\n")
+        path = write_compose(self.base, text, "cfg.yaml")
+        project = compose.ComposeProject(path)
+        model = compose.config_model(project, ["app"])
+        self.assertEqual(model["name"], "cfg")
+        app = model["services"]["app"]
+        self.assertNotIn("image", app)
+        self.assertEqual(app["build"],
+                         {"context": os.path.join(self.base, "ctx"),
+                          "dockerfile": "Dockerfile"})
+        self.assertEqual(app["mem_limit"], "67108864")
+        self.assertEqual(app["healthcheck"],
+                         {"test": ["CMD-SHELL", "curl -f localhost"],
+                          "interval": "90s"})
+        self.assertEqual(app["stop_grace_period"], "10s")
+        self.assertEqual(app["networks"], {"back": None, "front": None})
+        self.assertEqual(app["ports"],
+                         [{"mode": "ingress", "target": 80,
+                           "published": "8080", "protocol": "tcp"}])
+        self.assertEqual(app["volumes"],
+                         [{"type": "volume", "source": "ext",
+                           "target": "/data", "volume": {}},
+                          {"type": "volume", "target": "/anon",
+                           "volume": {}}])
+        self.assertEqual(model["networks"],
+                         {"back": {"name": "custom_back"},
+                          "front": {"name": "cfg_front"}})
+        self.assertEqual(model["volumes"],
+                         {"ext": {"name": "ext", "external": True}})
+        self.assertNotIn("uts", app)
+
+        text = ("services:\n"
+                "  app:\n"
+                "    image: busybox:latest\n"
+                "    uts: host\n")
+        path = write_compose(self.base, text, "uts.yaml")
+        project = compose.ComposeProject(path)
+        plan = project.plan("app")
+        self.assertEqual(plan["uts"], "host")
+        self.assertIn("--uts=host", compose.run_arguments(plan))
+        self.assertEqual(compose.config_service(project, "app",
+                                                plan)["uts"], "host")
+
+
+    def test_59_auto_images(self):
+        """Test59 up builds or pulls the images that are missing"""
+        text = ("name: images\n"
+                "services:\n"
+                "  app:\n"
+                "    build: ./app\n"
+                "  web:\n"
+                "    image: busybox:latest\n"
+                "    depends_on: [app]\n")
+        path = write_compose(self.base, text, "images.yaml")
+        fake = FakeUdocker()
+        (status, dummy, errors, fake, dummy2) = self.run_compose(
+            ["up", "-d", "--file=" + path], fake, images=False)
+        self.assertEqual(status, 0, errors)
+        commands = fake.commands()
+        self.assertIn(["build", "-t=images_app:latest", "--force",
+                       os.path.join(self.base, "app")], commands)
+        self.assertIn(["pull", "busybox:latest"], commands)
+        self.assertLess(commands.index(["pull", "busybox:latest"]),
+                        commands.index(create_cmd(
+                            "images_web_1", "busybox:latest", "images",
+                            "web")))
+
+        fake = FakeUdocker()
+        (status, dummy, errors, fake, dummy2) = self.run_compose(
+            ["up", "-d", "--file=" + path], fake)
+        self.assertEqual(status, 0, errors)
+        commands = fake.commands()
+        self.assertFalse([command for command in commands
+                          if command[0] == "build"])
+        self.assertFalse([command for command in commands
+                          if command[0] == "pull"])
+
+        fake = FakeUdocker()
+        self.run_compose(["up", "-d", "--build", "--file=" + path], fake)
+        self.assertIn(["build", "-t=images_app:latest", "--force",
+                       os.path.join(self.base, "app")], fake.commands())
+
+        fake = FakeUdocker()
+        self.run_compose(["up", "-d", "--no-build", "--pull=never",
+                          "--file=" + path], fake, images=False)
+        commands = fake.commands()
+        self.assertFalse([command for command in commands
+                          if command[0] in ("build", "pull")])
+
+        (status, dummy, errors, dummy2, dummy3) = self.run_compose(
+            ["up", "-d", "--pull=bogus", "--file=" + path])
+        self.assertEqual(status, 1)
+        self.assertIn("invalid --pull value", errors)
+
+        fake = FakeUdocker()
+        (status, dummy, errors, fake, dummy2) = self.run_compose(
+            ["run", "--file=" + path, "web", "sh", "-c", "true"], fake,
+            images=False)
+        self.assertEqual(status, 0, errors)
+        self.assertIn(["pull", "busybox:latest"], fake.commands())
+
+
+class ComposeProgressTestCase(ComposeCommandTestCase):
+    """The compose progress writer and the log line prefixes"""
+
+    def test_60_progress_plain_and_quiet(self):
+        """Test60 plain prints one space separated line per event, quiet none"""
+        out = io.StringIO()
+        progress = compose.Progress("plain", True, out=out)
+        progress.start("up")
+        progress.event("Container app_1", "Creating")
+        progress.event("Container app_1", "Created", "done")
+        progress.done(True)
+        self.assertEqual(out.getvalue(),
+                         " Container app_1 Creating \n"
+                         " Container app_1 Created \n")
+        out = io.StringIO()
+        progress = compose.Progress("quiet", True, out=out)
+        progress.start("up")
+        progress.event("Container app_1", "Creating")
+        progress.done(True)
+        self.assertEqual(out.getvalue(), "")
+
+    def test_61_progress_json(self):
+        """Test61 json prints one machine readable event per line"""
+        out = io.StringIO()
+        progress = compose.Progress("json", True, out=out)
+        progress.start("pull")
+        progress.event("Image alpine:3.19", "Pulling")
+        progress.event("Image alpine:3.19", "Pulled", "done")
+        records = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(records, [
+            {"id": "Image alpine:3.19", "status": "Working",
+             "text": "Pulling"},
+            {"id": "Image alpine:3.19", "status": "Done", "text": "Pulled"},
+        ])
+
+    def test_62_progress_mode_selection(self):
+        """Test62 --progress and --ansi select the writer like compose"""
+        stderr = Mock()
+        with patch.object(compose.sys, "stderr", stderr):
+            stderr.isatty.return_value = False
+            self.assertEqual(compose._progress({}).mode, "plain")
+            stderr.isatty.return_value = True
+            self.assertEqual(compose._progress({}).mode, "tty")
+            self.assertEqual(compose._progress({"--ansi": "never"}).mode,
+                             "plain")
+        for (value, mode) in (("quiet", "quiet"), ("none", "quiet"),
+                              ("json", "json"), ("plain", "plain"),
+                              ("tty", "tty")):
+            self.assertEqual(compose._progress({"--progress": value}).mode,
+                             mode)
+        for options in ({"--progress": "tty", "--ansi": "never"},
+                        {"--progress": "plain", "--ansi": "always"},
+                        {"--progress": "bogus"}):
+            with self.assertRaises(compose.ComposeError):
+                compose._progress(options)
+
+    def test_63_progress_tty_frame(self):
+        """Test63 the tty block matches the compose layout and timer"""
+        clock = [100.0]
+        out = io.StringIO()
+        progress = compose.Progress("tty", True, out=out,
+                                    now=lambda: clock[0])
+        with patch.object(compose, "_terminal_size", return_value=(50, 24)):
+            progress.start("pull")
+            progress.event("Image docker.io/library/nginx-long-name",
+                           "Pulling")
+            clock[0] += 2
+            progress.event("Image docker.io/library/nginx-long-name",
+                           "Pulled", "done")
+            progress.event("Image docker.io/library/postgres-database",
+                           "Pulling")
+        lines = [re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", line).rstrip()
+                 for line in progress.prev]
+        self.assertIn("\033[2K", out.getvalue())
+        self.assertIn("\033[?25l", out.getvalue())
+        self.assertEqual(lines, [
+            "[+] pull 1/2",
+            " \u2714 Image docker.io/library/nginx-l... Pulled  2.0s",
+            " \u280b Image docker.io/library/postgre... Pulling 0.0s",
+        ])
+
+    def test_64_progress_attached_hides_start(self):
+        """Test64 attached up does not paint start rows over the log stream"""
+        progress = compose.Progress("tty", False, out=io.StringIO())
+        progress.start("up")
+        progress.event("Container app_1", "Created", "done")
+        progress.event("Container app_1", "Starting")
+        progress.event("Container app_1", "Started", "done")
+        self.assertEqual(progress.rows["Container app_1"]["text"], "Created")
+        progress.start("start")
+        progress.event("Container app_1", "Starting")
+        self.assertEqual(progress.rows["Container app_1"]["text"], "Starting")
+
+    def test_65_log_prefixes(self):
+        """Test65 log prefixes pad to the longest name like docker compose"""
+        prefixes = compose.LogPrefixes(True, False)
+        self.assertEqual(prefixes.prefix("web-1"), "web-1  | ")
+        self.assertEqual(prefixes.prefix("db-1"), "db-1   | ")
+        self.assertEqual(prefixes.prefix("web-1"), "web-1  | ")
+        self.assertEqual(compose.LogPrefixes(False, False).prefix("web-1"), "")
+        colored = compose.LogPrefixes(True, True)
+        self.assertEqual(colored.prefix("web-1"), "\033[36mweb-1  | \033[0m")
+        self.assertEqual(colored.prefix("db-1"), "\033[33mdb-1   | \033[0m")
+
+    def test_66_logs_prefix_flags(self):
+        """Test66 compose logs prefixes every line unless --no-log-prefix"""
+        fake = FakeUdocker(logs={"myproj_web_1": "web line\nother line\n"})
+        (status, out, errors, fake, dummy) = self.run_compose(
+            ["logs", "web", "--file=" + self.path], fake)
+        self.assertEqual(status, 0, errors)
+        self.assertEqual(out, "myproj_web_1  | web line\n"
+                              "myproj_web_1  | other line\n")
+        fake = FakeUdocker(logs={"myproj_web_1": "web line\n"})
+        (status, out, errors, fake, dummy) = self.run_compose(
+            ["logs", "--no-log-prefix", "web", "--file=" + self.path], fake)
+        self.assertEqual(status, 0, errors)
+        self.assertEqual(out, "web line\n")
+
+    def test_67_up_progress_events(self):
+        """Test67 up -d reports create and start events on stderr"""
+        (status, out, errors, fake, dummy) = self.run_compose(
+            ["up", "-d", "--file=" + self.path])
+        self.assertEqual(status, 0)
+        self.assertEqual(out, "")
+        for name in ("myproj_db_1", "myproj_web_1"):
+            self.assertIn(" Container %s Creating " % name, errors)
+            self.assertIn(" Container %s Created " % name, errors)
+            self.assertIn(" Container %s Starting " % name, errors)
+            self.assertIn(" Container %s Started " % name, errors)
+        self.assertNotIn("Info:", errors)
+
+    def test_68_progress_modes_on_commands(self):
+        """Test68 --progress quiet and json reach the command writers"""
+        (status, out, errors, fake, dummy) = self.run_compose(
+            ["up", "-d", "--progress=quiet", "--file=" + self.path])
+        self.assertEqual(status, 0)
+        self.assertEqual(errors, "")
+        (status, out, errors, fake, dummy) = self.run_compose(
+            ["up", "-d", "--progress=json", "--file=" + self.path])
+        self.assertEqual(status, 0)
+        records = [json.loads(line) for line in errors.splitlines()]
+        self.assertIn({"id": "Container myproj_db_1", "status": "Done",
+                       "text": "Started"}, records)
+        (status, out, errors, fake, dummy) = self.run_compose(
+            ["up", "-d", "--progress=bogus", "--file=" + self.path])
+        self.assertEqual(status, 1)
+        self.assertIn('unsupported --progress value "bogus"', errors)
+
+    def test_69_down_and_pull_progress(self):
+        """Test69 down reports Removed rows and pull reports Pulled rows"""
+        fake = FakeUdocker(containers=[{"name": "myproj_web_1",
+                                        "status": "running",
+                                        "image": "busybox:latest"},
+                                       {"name": "myproj_db_1",
+                                        "status": "running",
+                                        "image": "busybox:latest"}])
+        (status, out, errors, fake, dummy) = self.run_compose(
+            ["down", "--file=" + self.path], fake)
+        self.assertEqual(status, 0)
+        self.assertIn(" Container myproj_web_1 Stopping ", errors)
+        self.assertIn(" Container myproj_web_1 Stopped ", errors)
+        self.assertIn(" Container myproj_web_1 Removed ", errors)
+        fake = FakeUdocker()
+        (status, out, errors, fake, dummy) = self.run_compose(
+            ["pull", "db", "--file=" + self.path], fake, images=False)
+        self.assertEqual(status, 0)
+        self.assertIn(" Image busybox:latest Pulling ", errors)
+        self.assertIn(" Image busybox:latest Pulled ", errors)
+
+    def test_60_network_mode(self):
+        """Test60 network_mode none maps to the run flag, others warn"""
+        text = ("name: net\n"
+                "services:\n"
+                "  alone:\n"
+                "    image: busybox:latest\n"
+                "    network_mode: none\n"
+                "  legacy:\n"
+                "    image: busybox:latest\n"
+                "    network_mode: \"service:alone\"\n"
+                "  joined:\n"
+                "    image: busybox:latest\n"
+                "    networks: [back]\n")
+        path = write_compose(self.base, text, "net.yaml")
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            project = compose.ComposeProject(path)
+            alone = project.plan("alone")
+            legacy = project.plan("legacy")
+            joined = project.plan("joined")
+        self.assertEqual(alone["netmode"], "none")
+        self.assertEqual(legacy["netmode"], "")
+        self.assertEqual(joined["netmode"], "")
+        self.assertIn("--network=none", compose.run_arguments(alone))
+        messages = errors.getvalue()
+        self.assertIn("network_mode service:alone", messages)
+        self.assertIn("networks are not isolated", messages)
+
+
+class ComposeWaitTestCase(TestCase):
+    """Health waiting follows docker compose: no fixed timeout by default"""
+
+    def test_01_wait_helpers(self):
+        """Test01 no default timeout, healthy/exit detection"""
+        self.assertEqual(compose._wait_healthy.__defaults__, (0,))
+        self.assertEqual(compose._wait_running.__defaults__, (0,))
+        with patch.object(compose, "_inspect_field",
+                          side_effect=["starting", "starting", "healthy"]), \
+                patch.object(compose.time, "sleep") as sleep:
+            self.assertTrue(compose._wait_healthy("c"))
+        self.assertTrue(sleep.called)
+        with patch.object(compose, "_inspect_field",
+                          side_effect=["", "exited"]), \
+                patch.object(compose.time, "sleep"):
+            self.assertFalse(compose._wait_healthy("c"))
+        with patch.object(compose, "_inspect_field", return_value="running"):
+            self.assertTrue(compose._wait_running("c"))
+        with patch.object(compose, "_inspect_field", return_value="exited"):
+            self.assertFalse(compose._wait_running("c"))
+
+    def test_02_wait_services_timeout(self):
+        """Test02 --wait-timeout reaches the wait helpers, 0 for no limit"""
+        project = Mock()
+        project.plan.return_value = {"healthcheck": {"test": ["CMD", "true"]}}
+        with patch.object(compose, "list_containers", return_value=[]), \
+                patch.object(compose, "container_index", return_value={}), \
+                patch.object(compose, "_service_containers",
+                             return_value=["cid"]), \
+                patch.object(compose, "_wait_healthy",
+                             return_value=True) as wait:
+            self.assertTrue(compose._wait_services(project, ["app"], 0))
+        wait.assert_called_with("cid", 0)
+
+    def test_03_depends_on_healthy_requires_healthcheck(self):
+        """Test03 a healthy dependency without a healthcheck is an error"""
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base)
+        text = (
+            "name: dep\n"
+            "services:\n"
+            "  db:\n"
+            "    image: busybox:latest\n"
+            "  web:\n"
+            "    image: busybox:latest\n"
+            "    depends_on:\n"
+            "      db:\n"
+            "        condition: service_healthy\n"
+        )
+        path = write_compose(base, text, "nohealth.yaml")
+        errors = io.StringIO()
+        with patch.object(compose.subprocess, "Popen", FakeUdocker()), \
+                patch.object(compose.sys, "argv",
+                             ["udocker", "compose", "up", "-d",
+                              "--file=" + path]), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(errors):
+            status = compose.do_compose(FakeCLI(), Mock())
+        self.assertEqual(status, 1)
+        self.assertIn("has no healthcheck", errors.getvalue())
 
 
 if __name__ == '__main__':

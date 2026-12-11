@@ -68,6 +68,20 @@ class UvolumeTestCase(TestCase):
         uvol = Uvolume('/data')
         self.assertEqual(uvol.split(), ('/data', '/data'))
 
+    def test_04_anonymous(self):
+        """Test04 anonymous volume bindings (-v /path)"""
+        self.assertTrue(Uvolume('/data').anonymous)
+        self.assertTrue(Uvolume('/data:ro').anonymous)
+        self.assertTrue(Uvolume('/data:rw,Z').anonymous)
+        self.assertTrue(Uvolume(':/data').anonymous)
+        self.assertFalse(Uvolume('/data:/mnt').anonymous)
+        self.assertFalse(Uvolume('/data:/mnt:ro').anonymous)
+        self.assertFalse(Uvolume('name:/mnt').anonymous)
+        self.assertFalse(Uvolume('./data:/mnt').anonymous)
+        self.assertEqual(Uvolume('/data').anonymous_spec(), '/data')
+        self.assertEqual(Uvolume('/data:ro').anonymous_spec(), '/data:ro')
+        self.assertEqual(Uvolume(':/data').anonymous_spec(), '/data')
+
 
 if __name__ == '__main__':
     main()

@@ -215,7 +215,8 @@ class PRootEngine(ExecutionEngineCommon):
         self._run_banner(self.opt["cmd"][0])
         return self._exec_command(cmd_l)
 
-    def exec_command(self, container_id, command, cwd="", env_vars=None):
+    def exec_command(self, container_id, command, cwd="", env_vars=None,
+                     capture=False):
         """Run a command in the container without starting an init process"""
         saved_environ = dict(os.environ)
         try:
@@ -229,7 +230,7 @@ class PRootEngine(ExecutionEngineCommon):
             cmd_l = self._build_command_line()
             Msg().out("CMD =", cmd_l, l=Msg.VER)
             self._prepare_environment()
-            return self._exec_command(cmd_l)
+            return self._exec_command(cmd_l, capture=capture)
         finally:
             os.environ.clear()
             os.environ.update(saved_environ)

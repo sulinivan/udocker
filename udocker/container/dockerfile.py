@@ -8,6 +8,7 @@ import json
 import shlex
 import shutil
 import ssl
+import stat
 import tarfile
 import time
 import hashlib
@@ -21,6 +22,7 @@ from udocker.helper.unique import Unique
 from udocker.utils.fileutil import FileUtil
 from udocker.utils.uenv import Uenv
 from udocker.utils.chksum import ChkSUM
+from udocker.container.structure import ContainerStructure
 from udocker.engine.execmode import ExecutionMode
 
 
@@ -111,33 +113,65 @@ class ContainerBuilder(object):
     Limitations: ADD downloads remote URLs but does not unpack remote
     archives, HEALTHCHECK metadata is stored but not executed (there is no
     daemon), RUN executes using the execution mode currently configured for
-    the container, and commit() packs the whole container filesystem into a
-    single layer (docker produces diff layers, so images grow with each
-    build).
+    the container. commit() records one diff layer per instruction (an empty
+    layer for metadata-only ones), with the filesystem inherited from the
+    FROM image as the bottom layer; a builder that collected no layers, e.g.
+    a container committed without run_instructions(), still packs the whole
+    ROOT into a single layer.
     """
 
     SHELL_CMD = ["/bin/sh", "-c"]
+
+    # Instructions that only change image metadata: they have no filesystem
+    # diff, docker still records an (empty) layer for each of them.
+    _METADATA_INSTRUCTIONS = frozenset((
+        "ARG", "ENV", "LABEL", "EXPOSE", "CMD", "ENTRYPOINT", "USER",
+        "SHELL", "HEALTHCHECK", "STOPSIGNAL", "ONBUILD", "MAINTAINER",
+    ))
 
     _OPT_DEFAULTS = {
         "nometa": False, "nosysdirs": False, "dri": False,
         "bindhome": False, "hostenv": False, "hostauth": False,
         "containerauth": False, "novol": [], "envfile": [], "vol": [],
         "cpuset": "", "entryp": [], "hostname": "", "domain": "",
-        "volfrom": [], "portsmap": [], "portsexp": [], "devices": [],
+        "volfrom": [], "portsmap": [], "devices": [],
         "nobanner": True, "netcoop": False, "kernel": "", "platform": "",
         "dns": [], "dnssearch": [],
     }
 
-    def __init__(self, localrepo, container_id, context_dir="."):
+    def __init__(self, localrepo, container_id, context_dir=".",
+                 collect_layers=True, no_cache=False, cache_from=None):
         self.localrepo = localrepo
         self.container_id = container_id
         self.container_dir = localrepo.cd_container(container_id)
         self.container_root = self.container_dir + "/ROOT"
         self.context_dir = context_dir
+        self.collect_layers = collect_layers
+        self.no_cache = bool(no_cache)
+        self.stage_layers = []        # layer ids, oldest first
+        self.stage_layer_files = []   # layer file paths, oldest first
+        self.build_cache = {}         # cache key -> layer id, stored by build
+        self.cache_from = cache_from or {}
+        self._cache_index = None
+        self._context_digest = None
+        self._parent_key = None
+        self._remote_fetched = False
         self.container_json = self.localrepo.load_json(
             self.container_dir + "/container.json") or {}
         self.config = self.container_json.get("config") or {}
         self.container_json["config"] = self.config
+        # the image id is lost when commit() replaces the json, so make the
+        # base of the cache key chain out of it while it is still here.
+        # Pulled schema 2 images carry no id: their diff_ids identify the
+        # base filesystem just as well
+        base_id = self.container_json.get("id")
+        if not base_id:
+            diff_ids = (self.container_json.get("rootfs") or {}).get(
+                "diff_ids") or []
+            if diff_ids:
+                base_id = "diff_ids:" + ",".join(
+                    [str(item) for item in diff_ids])
+        self.base_key = self._hash("FROM\0" + (base_id or ""))
         self.envs = Uenv()
         self.envs.extend(self.config.get("Env") or [])
         self.args = {}
@@ -282,10 +316,320 @@ class ContainerBuilder(object):
                 Msg().out("Warning: cannot restore xattr", name, ":",
                           error, l=Msg.WAR)
 
+    @staticmethod
+    def _snapshot(root):
+        """Map every path under root to (kind, size, mtime_ns, mode, link).
+        Symlinks are not followed; the root entry itself is not recorded.
+        ponytail: mtime+size+mode is the change key (docker hashes content),
+        a same-size rewrite that preserves the mtime is seen as unchanged.
+        """
+        snapshot = {}
+        for (dirpath, dirnames, filenames) in os.walk(root,
+                                                      followlinks=False):
+            for name in dirnames + filenames:
+                path = os.path.join(dirpath, name)
+                try:
+                    st = os.lstat(path)
+                except (IOError, OSError):
+                    continue
+                link = ""
+                if stat.S_ISDIR(st.st_mode):
+                    kind = "d"
+                elif stat.S_ISLNK(st.st_mode):
+                    kind = "l"
+                    try:
+                        link = os.readlink(path)
+                    except (IOError, OSError):
+                        link = ""
+                elif stat.S_ISREG(st.st_mode):
+                    kind = "f"
+                elif stat.S_ISFIFO(st.st_mode):
+                    kind = "p"
+                else:
+                    # sockets and device nodes cannot be tarred rootless,
+                    # docker skips them in diffs as well
+                    kind = "o"
+                snapshot[os.path.relpath(path, root)] = (
+                    kind, st.st_size if kind == "f" else 0,
+                    st.st_mtime_ns, stat.S_IMODE(st.st_mode), link)
+        return snapshot
+
+    @staticmethod
+    def _diff_snapshots(before, after):
+        """Return (added, changed, removed) sorted relative paths between
+        two snapshots. A path whose type changed is a removal plus an add,
+        docker whiteouts the old type before extracting the new one"""
+        added = []
+        changed = []
+        removed = []
+        for (path, signature) in after.items():
+            old = before.get(path)
+            if old is None:
+                added.append(path)
+            elif old[0] != signature[0]:
+                removed.append(path)
+                added.append(path)
+            elif old != signature:
+                changed.append(path)
+        for path in before:
+            if path not in after:
+                removed.append(path)
+        return (sorted(added), sorted(changed), sorted(removed))
+
+    @staticmethod
+    def _whiteout_paths(removed):
+        """Topmost removed paths: one whiteout removes a whole deleted
+        subtree, its children need no marker"""
+        removed_set = set(removed)
+        return [path for path in removed
+                if os.path.dirname(path) not in removed_set]
+
+    def _tar_add(self, tfile, relpath, signature, hardlinks):
+        """Add one added/changed path to the layer tar. Hardlinks are
+        preserved only when the target is archived in this same layer"""
+        (kind, size, mtime_ns, mode, link) = signature
+        path = os.path.join(self.container_root, relpath)
+        info = tarfile.TarInfo("./" + relpath.replace(os.sep, "/"))
+        info.mode = mode
+        info.mtime = mtime_ns // 1000000000
+        if kind == "d":
+            info.type = tarfile.DIRTYPE
+        elif kind == "l":
+            info.type = tarfile.SYMTYPE
+            info.linkname = link
+        elif kind == "o":
+            return
+        elif kind == "p":
+            info.type = tarfile.FIFOTYPE
+        else:
+            try:
+                st = os.lstat(path)
+            except (IOError, OSError):
+                return
+            inode = (st.st_dev, st.st_ino)
+            first = hardlinks.get(inode)
+            if first is not None and st.st_nlink > 1:
+                # ponytail: a hardlink pair split across layers becomes
+                # two regular files, content is identical either way
+                info.type = tarfile.LNKTYPE
+                info.linkname = "./" + first
+            else:
+                hardlinks[inode] = relpath
+                info.type = tarfile.REGTYPE
+                info.size = size
+                with open(path, "rb") as filep:
+                    tfile.addfile(info, filep)
+                return
+        tfile.addfile(info)
+
+    def _write_layer(self, before, after):
+        """Write the filesystem diff between two snapshots as one docker
+        style layer tar: added/changed paths plus .wh.<name> markers for
+        removed paths. An identical pair of snapshots yields an empty tar,
+        as docker does for metadata-only instructions. Returns the
+        (layer_id, layer_file) tuple, (None, None) on failure.
+        ponytail: xattrs are not recorded, the layer round-trip keeps
+        content, mode, mtime, symlink and hardlink targets only"""
+        (added, changed, removed) = self._diff_snapshots(before, after)
+        layer_id = Unique().layer_v1()
+        layer_file = self.localrepo.layersdir + "/" + layer_id + ".layer"
+        self._ensure_dir(self.localrepo.layersdir)
+        hardlinks = {}
+        try:
+            with tarfile.open(layer_file, "w",
+                              format=tarfile.PAX_FORMAT) as tfile:
+                for relpath in sorted(added + changed):
+                    self._tar_add(tfile, relpath, after[relpath], hardlinks)
+                for relpath in self._whiteout_paths(removed):
+                    (head, tail) = os.path.split(relpath)
+                    name = head + "/.wh." + tail if head \
+                        else ".wh." + tail
+                    info = tarfile.TarInfo("./" + name.replace(os.sep, "/"))
+                    info.type = tarfile.REGTYPE
+                    info.size = 0
+                    info.mode = 0
+                    tfile.addfile(info)
+        except (IOError, OSError, tarfile.TarError) as error:
+            Msg().err("Error: writing image layer:", error)
+            return (None, None)
+        return (layer_id, layer_file)
+
+    @staticmethod
+    def _hash(text):
+        """Hex sha256 of a build cache key chain"""
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def _layer_file(self, layer_id):
+        """Path of a layer tarball in the local repository"""
+        return self.localrepo.layersdir + "/" + layer_id + ".layer"
+
+    def _context_relpaths(self):
+        """Sorted relative paths of the build context files"""
+        relpaths = []
+        for (dirpath, dummy_dirs, filenames) in os.walk(self.context_dir):
+            for name in filenames:
+                path = os.path.join(dirpath, name)
+                relpaths.append(os.path.relpath(path, self.context_dir))
+        return sorted(relpaths)
+
+    def _context_files_digest(self):
+        """Digest of the whole build context: sorted relative path plus the
+        sha256 of the file contents, computed once per build.
+        ponytail: docker honours .dockerignore and hashes only the sources
+        of each COPY/ADD step, this hashes every context file; upgrade it
+        when build contexts get large.
+        """
+        if self._context_digest is None:
+            digest = hashlib.sha256()
+            for relpath in self._context_relpaths():
+                file_digest = hashlib.sha256()
+                try:
+                    with open(os.path.join(self.context_dir, relpath),
+                              "rb") as filep:
+                        for chunk in iter(lambda: filep.read(65536), b""):
+                            file_digest.update(chunk)
+                except (IOError, OSError):
+                    file_digest.update(b"unreadable")
+                digest.update(relpath.encode("utf-8", "replace") + b"\0")
+                digest.update(file_digest.digest())
+            self._context_digest = digest.hexdigest()
+        return self._context_digest
+
+    def _step_key(self, instruction, arg, metadata):
+        """Cache key of one instruction, chained to the parent key, the
+        instruction and its expanded argument. COPY and ADD also depend on
+        the context digest; metadata uses a META marker so that a metadata
+        change invalidates every layer after it."""
+        parent = self._parent_key or self.base_key
+        if metadata:
+            text = parent + "\0META\0" + instruction + "\0" + arg
+        else:
+            text = parent + "\0" + instruction + "\0" + arg
+            if instruction in ("COPY", "ADD"):
+                text += "\0" + self._context_files_digest()
+        return self._hash(text)
+
+    @staticmethod
+    def _remote_add(instruction, arg):
+        """ADD fetches HTTP(S) sources, whose content is not part of the
+        context digest: such a layer is never cached, the key is still
+        computed so the rest of the instruction chain stays stable"""
+        return instruction.upper() == "ADD" and \
+            re.search(r"https?://", arg) is not None
+
+    def _cache_path(self):
+        """Path of the build cache index in the local repository"""
+        topdir = getattr(self.localrepo, "topdir", "")
+        if not isinstance(topdir, str) or not topdir:
+            return ""
+        return topdir + "/buildcache.json"
+
+    def _read_cache(self):
+        """Load the cache index lazily; a broken file means an empty one"""
+        if self._cache_index is not None:
+            return self._cache_index
+        self._cache_index = {}
+        cache_file = self._cache_path()
+        if not cache_file:
+            return self._cache_index
+        try:
+            with open(cache_file, "r") as filep:
+                data = json.load(filep)
+        except (IOError, OSError, ValueError, TypeError):
+            data = None
+        if isinstance(data, dict):
+            for (key, entry) in data.items():
+                if isinstance(entry, dict):
+                    self._cache_index[str(key)] = entry
+        return self._cache_index
+
+    def _write_cache(self):
+        """Rewrite the cache index atomically, one stored entry at a time"""
+        cache_file = self._cache_path()
+        if not cache_file:
+            return
+        tmp_file = cache_file + ".tmp"
+        try:
+            with open(tmp_file, "w") as filep:
+                json.dump(self._read_cache(), filep, sort_keys=True)
+            os.replace(tmp_file, cache_file)
+        except (IOError, OSError, ValueError, TypeError) as error:
+            Msg().out("Warning: cannot write the build cache:", error,
+                      l=Msg.WAR)
+            try:
+                os.remove(tmp_file)
+            except OSError:
+                pass
+
+    def _cache_lookup(self, key):
+        """Layer id cached under key, None if absent or no longer usable"""
+        if self.no_cache:
+            return None
+        entry = self._read_cache().get(key)
+        if not isinstance(entry, dict):
+            return None
+        layer_id = entry.get("layer")
+        if not isinstance(layer_id, str) or \
+                not os.path.isfile(self._layer_file(layer_id)):
+            return None
+        return layer_id
+
+    def _cache_store(self, key, layer_id):
+        """Record a freshly written layer and persist the index"""
+        self._read_cache()[key] = {"layer": layer_id}
+        self.build_cache[key] = layer_id
+        self._write_cache()
+
+    def _import_cache_from(self):
+        """Merge the build_cache exported by the --cache-from images into
+        the local index, keeping only entries whose layer file still
+        exists. Layer ids come from image metadata, so validate them"""
+        if not self.cache_from:
+            return
+        index = self._read_cache()
+        changed = False
+        for (key, layer_id) in self.cache_from.items():
+            if not isinstance(layer_id, str) or \
+                    not re.match(r"^[0-9a-f]{64}$", layer_id):
+                continue
+            if not os.path.isfile(self._layer_file(layer_id)):
+                continue
+            if index.get(key, {}).get("layer") == layer_id:
+                continue
+            index[key] = {"layer": layer_id}
+            changed = True
+        if changed:
+            self._write_cache()
+
     def run_instructions(self, instructions):
         """Apply all parsed Dockerfile instructions of a single stage,
         in order. FROM is not expected here: the caller splits a
-        Dockerfile into per-stage instruction lists beforehand"""
+        Dockerfile into per-stage instruction lists beforehand.
+        When collecting layers, every applied instruction gets its own
+        diff layer appended to stage_layers in application order. Cached
+        layers are reused unless no_cache is set; a cache hit is applied
+        to the container ROOT instead of running the instruction handler.
+        """
+        if self.collect_layers:
+            self._read_cache()
+            self._import_cache_from()
+        previous = self._snapshot(self.container_root) \
+            if self.collect_layers else None
+        if previous and not self.stage_layers:
+            # the FROM image layers are not referenced by the new v1 tag,
+            # so archive the inherited filesystem as the bottom layer
+            layer_id = self._cache_lookup(self.base_key)
+            if layer_id:
+                Msg().out(" ---> Using cache", l=Msg.INF)
+                self.build_cache[self.base_key] = layer_id
+            else:
+                (layer_id, dummy) = self._write_layer({}, previous)
+                if not layer_id:
+                    return False
+                self._cache_store(self.base_key, layer_id)
+                Msg().out(" ---> %s" % layer_id[:12], l=Msg.INF)
+            self.stage_layers.append(layer_id)
+            self.stage_layer_files.append(self._layer_file(layer_id))
         for (index, (instruction, raw_arg)) in enumerate(instructions):
             handler = getattr(self, "_do_" + instruction.lower(), None)
             if handler is None:
@@ -295,8 +639,56 @@ class ContainerBuilder(object):
             arg = self._expand(raw_arg)
             Msg().out("Step %d: %s %s" % (index + 1, instruction, arg),
                       l=Msg.INF)
-            if not handler(arg):
-                return False
+            metadata = instruction.upper() in self._METADATA_INSTRUCTIONS
+            cacheable = not self._remote_fetched and \
+                not self._remote_add(instruction, arg)
+            layer_id = None
+            key = None
+            if self.collect_layers:
+                key = self._step_key(instruction, arg, metadata)
+                if cacheable:
+                    layer_id = self._cache_lookup(key)
+            if layer_id:
+                if not metadata:
+                    if not ContainerStructure(self.localrepo)._untar_layers(
+                            [self._layer_file(layer_id)],
+                            self.container_root):
+                        return False
+                    previous = self._snapshot(self.container_root)
+                    if instruction.upper() in ("WORKDIR", "VOLUME") and \
+                            not handler(arg):
+                        return False
+                elif not handler(arg):
+                    # metadata still changes the config of the image
+                    return False
+                Msg().out(" ---> Using cache", l=Msg.INF)
+                self.build_cache[key] = layer_id
+            else:
+                if not handler(arg):
+                    return False
+                if self._remote_add(instruction, arg):
+                    # the fetched content is not predictable from the
+                    # instruction, so no later layer of this stage is
+                    # served from the cache either
+                    self._remote_fetched = True
+                if not self.collect_layers:
+                    continue
+                if metadata:
+                    (layer_id, dummy) = self._write_layer({}, {})
+                else:
+                    current = self._snapshot(self.container_root)
+                    (layer_id, dummy) = self._write_layer(previous, current)
+                    previous = current
+                if not layer_id:
+                    return False
+                if cacheable:
+                    self._cache_store(key, layer_id)
+                Msg().out(" ---> %s" % layer_id[:12], l=Msg.INF)
+            if not self.collect_layers:
+                continue
+            self.stage_layers.append(layer_id)
+            self.stage_layer_files.append(self._layer_file(layer_id))
+            self._parent_key = key
         return True
 
     def _do_arg(self, arg):
@@ -842,7 +1234,9 @@ class ContainerBuilder(object):
 
     def commit(self, imagerepo, tag, message=None, author=None):
         """Create a new local image from the current container filesystem
-        and accumulated metadata"""
+        and accumulated metadata. Layers collected during run_instructions()
+        are kept as they are, one per instruction; without them the whole
+        container ROOT is packed into a single layer as before"""
         self.localrepo.setup_imagerepo(imagerepo)
         if not self.localrepo.setup_tag(tag):
             Msg().err("Error: setting up image repository and tag")
@@ -850,15 +1244,22 @@ class ContainerBuilder(object):
         if not self.localrepo.set_version("v1"):
             Msg().err("Error: setting repository version")
             return False
-        layer_id = Unique().layer_v1()
-        layer_file = self.localrepo.layersdir + '/' + layer_id + ".layer"
-        json_file = self.localrepo.layersdir + '/' + layer_id + ".json"
-        if not FileUtil(self.container_root).tar(layer_file):
-            Msg().err("Error: creating image layer from container filesystem")
-            return False
-        self.localrepo.add_image_layer(layer_file)
-        self.localrepo.save_json("ancestry", [layer_id])
-        self.container_json["id"] = layer_id
+        if self.stage_layers:
+            layer_ids = list(self.stage_layers)
+            layer_files = list(self.stage_layer_files)
+        else:
+            layer_id = Unique().layer_v1()
+            layer_file = self.localrepo.layersdir + '/' + layer_id + ".layer"
+            if not FileUtil(self.container_root).tar(layer_file):
+                Msg().err("Error: creating image layer from container "
+                          "filesystem")
+                return False
+            layer_ids = [layer_id]
+            layer_files = [layer_file]
+        for layer_file in layer_files:
+            self.localrepo.add_image_layer(layer_file)
+        self.localrepo.save_json("ancestry", list(reversed(layer_ids)))
+        self.container_json["id"] = layer_ids[-1]
         self.container_json["comment"] = message or "created by udocker build"
         if author:
             self.container_json["author"] = author
@@ -868,13 +1269,21 @@ class ContainerBuilder(object):
             self.container_json["architecture"] = HostInfo().arch("docker")
         if not self.container_json.get("os"):
             self.container_json["os"] = HostInfo().osversion()
-        self.container_json["size"] = FileUtil(layer_file).size()
-        layer_chksum = ChkSUM().hash(layer_file, "sha256")
-        if layer_chksum:
+        self.container_json["size"] = sum(
+            FileUtil(layer_file).size() for layer_file in layer_files)
+        diff_ids = []
+        for layer_file in layer_files:
+            layer_chksum = ChkSUM().hash(layer_file, "sha256")
+            if layer_chksum:
+                diff_ids.append("sha256:" + layer_chksum)
+        if diff_ids:
             self.container_json["rootfs"] = {
-                "type": "layers", "diff_ids": ["sha256:" + layer_chksum]}
+                "type": "layers", "diff_ids": diff_ids}
         self.container_json["config"] = self.config
         self.container_json["container_config"] = self.config
+        if self.build_cache:
+            self.container_json["build_cache"] = dict(self.build_cache)
+        json_file = self.localrepo.layersdir + '/' + layer_ids[-1] + ".json"
         if not self.localrepo.save_json(json_file, self.container_json):
             Msg().err("Error: saving image metadata")
             return False

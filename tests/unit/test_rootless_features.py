@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 from udocker.config import Config
 from udocker.cmdparser import CmdParser
 from udocker.cli import UdockerCLI
+from udocker.tools import container_hex_id
 from udocker.utils.portforward import PortForwarder
 
 
@@ -30,7 +31,7 @@ class RootlessFeaturesTestCase(TestCase):
     @staticmethod
     def _cli(localrepo):
         """Create a CLI object with the network/file helpers mocked"""
-        localrepo.homedir = "/home/user"
+        localrepo.topdir = "/home/user"
         with patch('udocker.cli.DockerIoAPI'), \
                 patch('udocker.cli.LocalFileAPI'), \
                 patch('udocker.cli.KeyStore'):
@@ -53,13 +54,17 @@ class RootlessFeaturesTestCase(TestCase):
         cli = self._cli(localrepo)
         builder = Mock()
         builder.commit.return_value = True
+        builder.container_json = {"id": "a" * 64}
         cmdp = CmdParser()
         cmdp.parse(["udocker", "commit", "-m", "my message",
                     "CID", "myrepo/myimage:latest"])
         with patch('udocker.cli.ContainerBuilder',
-                   return_value=builder) as mock_builder:
+                   return_value=builder) as mock_builder, \
+                patch('udocker.cli.Msg') as mock_msg:
             status = cli.do_commit(cmdp)
         self.assertEqual(status, 0)
+        self.assertEqual(mock_msg.return_value.out.call_args[0][0],
+                         "sha256:" + "a" * 64)
         mock_builder.assert_called_with(localrepo, "CID")
         builder.commit.assert_called_with("myrepo/myimage", "latest",
                                           message="my message", author=None)
@@ -233,7 +238,7 @@ class RootlessFeaturesTestCase(TestCase):
             self.assertEqual(cli.do_ps(cmdp), 0)
         output = mock_msg.return_value.out.call_args[0][0]
         data = json.loads(output)
-        self.assertEqual(data["ID"], "CID")
+        self.assertEqual(data["ID"], container_hex_id("CID"))
         self.assertEqual(data["State"], "exited")
         self.assertTrue(data["Status"].startswith("Exited (0)"))
         self.assertEqual(data["Image"], "myimage:latest")
@@ -333,7 +338,7 @@ class RootlessFeaturesTestCase(TestCase):
         localrepo.cd_container.return_value = container_dir
         cli = self._cli(localrepo)
         engine = Mock()
-        engine.opt = {"portsmap": ["8123:80"]}
+        engine.opt = {"portsmap": ["8123:8080"]}
         engine.run.return_value = 0
         exec_mode = Mock()
         exec_mode.get_engine.return_value = engine
@@ -347,7 +352,7 @@ class RootlessFeaturesTestCase(TestCase):
             status = cli.do_run(cmdp)
         self.assertEqual(status, 0)
         forwarder = mock_forwarder.return_value
-        forwarder.add.assert_called_with("8123", "80")
+        forwarder.add.assert_called_with("8123", "8080", "")
         self.assertTrue(forwarder.start.called)
         self.assertTrue(forwarder.stop.called)
 

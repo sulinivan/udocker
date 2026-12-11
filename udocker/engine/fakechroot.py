@@ -348,7 +348,8 @@ class FakechrootEngine(ExecutionEngineCommon):
         self._run_banner(self.opt["cmd"][0], '#')
         return self._exec_command(cmd_l, cwd=cwd)
 
-    def exec_command(self, container_id, command, cwd="", env_vars=None):
+    def exec_command(self, container_id, command, cwd="", env_vars=None,
+                     capture=False):
         """Run a command in the container without starting an init process"""
         saved_environ = dict(os.environ)
         try:
@@ -363,7 +364,7 @@ class FakechrootEngine(ExecutionEngineCommon):
             for item in env_vars or []:
                 self.opt["env"].append(item)
             cmd_l, run_cwd = self._build_command_line(exec_path)
-            return self._exec_command(cmd_l, cwd=run_cwd)
+            return self._exec_command(cmd_l, cwd=run_cwd, capture=capture)
         finally:
             os.environ.clear()
             os.environ.update(saved_environ)

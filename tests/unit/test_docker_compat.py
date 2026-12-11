@@ -4,6 +4,8 @@
 udocker unit tests: docker CLI compatibility (groups, ps/images output)
 """
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -16,7 +18,9 @@ from udocker.cmdparser import CmdParser
 from udocker.config import Config
 from udocker import supervisor
 from udocker.umain import expand_compat_argv
+from udocker import manifest
 from udocker.cli import _parse_time_arg
+from udocker.tools import container_hex_id, container_short_id
 
 
 class DockerCompatArgvTestCase(TestCase):
@@ -67,7 +71,7 @@ class DockerCompatOutputTestCase(TestCase):
 
     @staticmethod
     def _cli(localrepo):
-        localrepo.homedir = "/home/user"
+        localrepo.topdir = "/home/user"
         with patch('udocker.cli.DockerIoAPI'), \
                 patch('udocker.cli.LocalFileAPI'), \
                 patch('udocker.cli.KeyStore'):
@@ -131,21 +135,21 @@ class DockerCompatOutputTestCase(TestCase):
         self.assertIn("web", out)
         self.assertIn("0.0.0.0:18080->80/tcp", out)
         self.assertIn("(healthy)", out)
-        self.assertNotIn("ex1", out)
+        self.assertNotIn(container_short_id("ex1"), out)
         out_all = self._run_ps(localrepo, "-a")
-        self.assertIn("ex1", out_all)
+        self.assertIn(container_short_id("ex1"), out_all)
         self.assertIn("Exited (0)", out_all)
         out_quiet = self._run_ps(localrepo, "-q")
-        self.assertEqual(out_quiet.strip(), "run1")
+        self.assertEqual(out_quiet.strip(), container_short_id("run1"))
         out_filter = self._run_ps(localrepo, "-f", "status=exited")
-        self.assertIn("ex1", out_filter)
-        self.assertNotIn("run1", out_filter)
+        self.assertIn(container_short_id("ex1"), out_filter)
+        self.assertNotIn(container_short_id("run1"), out_filter)
         out_tmpl = self._run_ps(localrepo, "--format",
                                 "{{.ID}} {{.Names}} {{.State}}")
-        self.assertIn("run1 web running", out_tmpl)
+        self.assertIn(container_short_id("run1") + " web running", out_tmpl)
         out_json = self._run_ps(localrepo, "--format", "json")
         record = json.loads(out_json)
-        self.assertEqual(record["ID"], "run1")
+        self.assertEqual(record["ID"], container_hex_id("run1"))
         self.assertEqual(record["Names"], "web")
         self.assertEqual(record["State"], "running")
 
@@ -216,7 +220,7 @@ class DockerCompatOutputTestCase(TestCase):
             self.assertEqual(cli.do_inspect(cmdp), 0)
         data = json.loads(mock_msg.return_value.out.call_args[0][0])
         self.assertEqual(len(data), 1)
-        self.assertEqual(data[0]["Id"], cid)
+        self.assertEqual(data[0]["Id"], container_hex_id(cid))
         self.assertEqual(data[0]["Name"], "/web")
         self.assertEqual(data[0]["State"]["Status"], "exited")
         self.assertEqual(data[0]["State"]["ExitCode"], 7)
@@ -240,7 +244,7 @@ class DockerCompatOutputTestCase(TestCase):
                      "timestamp": "2026-11-10T10:00:00Z", "ports": []})
         localrepo = self._localrepo({"pau1": (container_dir, ["idle"])})
         out = self._run_ps(localrepo)
-        self.assertIn("pau1", out)
+        self.assertIn(container_short_id("pau1"), out)
         self.assertIn("(Paused)", out)
         out_state = self._run_ps(localrepo, "--format", "{{.State}}")
         self.assertEqual(out_state.strip(), "paused")
@@ -281,6 +285,137 @@ class DockerCompatOutputTestCase(TestCase):
         name = cli._generated_container_name()
         self.assertIn("_", name)
         self.assertGreater(len(name), 4)
+
+    def _run_info_like(self, method, argv, host="6.1.0", arch="amd64"):
+        """Run do_version/do_info with fixed build and host values"""
+        localrepo = Mock()
+        localrepo.get_containers_list.return_value = []
+        localrepo.get_imagerepos.return_value = []
+        localrepo.get_volumes_list.return_value = []
+        cli = self._cli(localrepo)
+        cmdp = CmdParser()
+        cmdp.parse(argv)
+        out = io.StringIO()
+        with patch('udocker.cli._build_info',
+                   return_value=("abc1234", "Wed Dec  9 16:27:22 2026")), \
+                patch('udocker.cli.HostInfo') as hostinfo, \
+                contextlib.redirect_stdout(out):
+            hostinfo.return_value.arch.return_value = arch
+            hostinfo.return_value.oskernel.return_value = host
+            hostinfo.return_value.osversion.return_value = "linux"
+            status = method(cli, cmdp)
+        return (status, out.getvalue())
+
+    def test_07a_version_text_layout(self):
+        """Test07a version prints the docker client and server blocks"""
+        (status, out) = self._run_info_like(
+            UdockerCLI.do_version, ["udocker", "version"])
+        self.assertEqual(status, 0)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "Client:")
+        self.assertEqual(lines[1], " Version:           1.3.17")
+        self.assertEqual(lines[2], " API version:       1.44")
+        self.assertEqual(lines[3], " Go version:        python %s"
+                         % __import__("sys").version.split()[0])
+        self.assertEqual(lines[4], " Git commit:        abc1234")
+        self.assertEqual(lines[5], " Built:             Wed Dec  9"
+                         " 16:27:22 2026")
+        self.assertEqual(lines[6], " OS/Arch:           linux/amd64")
+        self.assertEqual(lines[7], " Context:           default")
+        self.assertEqual(lines[8], "")
+        self.assertEqual(lines[9], "Server: udocker")
+        self.assertEqual(lines[10], " Engine:")
+        self.assertEqual(lines[11], "  Version:          1.3.17")
+        self.assertEqual(lines[12], "  API version:      1.44"
+                         " (minimum version 1.24)")
+        self.assertEqual(lines[13], "  Go version:       %s" % lines[3][20:])
+        self.assertEqual(lines[14], "  Git commit:       abc1234")
+        self.assertEqual(lines[15], "  Built:            Wed Dec  9"
+                         " 16:27:22 2026")
+        self.assertEqual(lines[16], "  OS/Arch:          linux/amd64")
+        self.assertEqual(lines[17], "  Experimental:     false")
+
+    def test_07b_version_json_and_templates(self):
+        """Test07b version --format json is docker key compatible"""
+        (status, out) = self._run_info_like(
+            UdockerCLI.do_version, ["udocker", "version", "--format=json"])
+        self.assertEqual(status, 0)
+        data = json.loads(out)
+        self.assertEqual(sorted(data["Client"]),
+                         ["ApiVersion", "Arch", "BuildTime", "Context",
+                          "DefaultAPIVersion", "GitCommit", "GoVersion",
+                          "Os", "Version"])
+        self.assertEqual(data["Server"]["Platform"], {"Name": "udocker"})
+        self.assertEqual(data["Server"]["MinAPIVersion"], "1.24")
+        self.assertEqual(data["Server"]["Components"][0]["Name"], "Engine")
+        self.assertEqual(data["Server"]["Components"][0]["Details"]
+                         ["Experimental"], "false")
+        (status, out) = self._run_info_like(
+            UdockerCLI.do_version,
+            ["udocker", "version", "-f", "{{.Client.APIVersion}} {{.Server.MinAPIVersion}}"])
+        self.assertEqual(out.strip(), "1.44 1.24")
+
+    def test_07c_short_version_flag(self):
+        """Test07c --version and -v print the docker style short line"""
+        for flag in ("--version", "-v", "-V"):
+            (status, out) = self._run_info_like(
+                UdockerCLI.do_version, ["udocker", flag])
+            self.assertEqual(status, 0)
+            self.assertEqual(out, "udocker version 1.3.17, build abc1234\n")
+
+    def test_07d_info_text_layout(self):
+        """Test07d info prints the docker client and server layout"""
+        (status, out) = self._run_info_like(
+            UdockerCLI.do_info, ["udocker", "info"])
+        self.assertEqual(status, 0)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "Client:")
+        self.assertEqual(lines[1], " Version:    1.3.17")
+        self.assertEqual(lines[2], " Context:    default")
+        self.assertEqual(lines[3], " Debug Mode: false")
+        self.assertEqual(lines[4], "")
+        self.assertEqual(lines[5], "Server:")
+        self.assertEqual(lines[6], " Containers: 0")
+        self.assertEqual(lines[7], "  Running: 0")
+        self.assertEqual(lines[8], "  Paused: 0")
+        self.assertEqual(lines[9], "  Stopped: 0")
+        self.assertEqual(lines[10], " Images: 0")
+        self.assertEqual(lines[11], " Server Version: 1.3.17")
+        self.assertEqual(lines[12], " Storage Driver: udocker")
+        self.assertEqual(lines[13], "  Repository: %s"
+                         % str(Config.conf['topdir']))
+        self.assertEqual(lines[14], " Logging Driver: udocker")
+        self.assertEqual(lines[15], " Cgroup Driver: none")
+        self.assertEqual(lines[16], " Plugins:")
+        self.assertEqual(lines[17], "  Volume: local")
+        self.assertEqual(lines[18], "  Network: host")
+        self.assertEqual(lines[19], "  Log: udocker")
+        self.assertEqual(lines[20], " Swarm: inactive")
+        self.assertEqual(lines[25], " CPUs: %s" % (os.cpu_count() or 0))
+        self.assertIn(" Total Memory: ", lines[26])
+        self.assertIn(" Docker Root Dir: ", out)
+        self.assertIn(" Insecure Registries:", out)
+        self.assertIn("  127.0.0.0/8", out)
+        self.assertEqual(lines[-1], " Live Restore Enabled: false")
+
+    def test_07e_info_json_and_templates(self):
+        """Test07e info --format json keeps the docker keys"""
+        (status, out) = self._run_info_like(
+            UdockerCLI.do_info, ["udocker", "info", "--format=json"])
+        self.assertEqual(status, 0)
+        data = json.loads(out)
+        self.assertEqual(data["ServerVersion"], "1.3.17")
+        self.assertEqual(data["Driver"], "udocker")
+        self.assertEqual(data["OSType"], "linux")
+        self.assertEqual(data["Swarm"]["LocalNodeState"], "inactive")
+        self.assertEqual(data["ClientInfo"]["Version"], "1.3.17")
+        self.assertNotIn("StorageDriver", data)
+        self.assertNotIn("Volumes", data)
+        (status, out) = self._run_info_like(
+            UdockerCLI.do_info,
+            ["udocker", "info", "-f",
+             "{{.ServerVersion}} {{.ClientInfo.Context}}"])
+        self.assertEqual(out.strip(), "1.3.17 default")
 
     def test_08_network(self):
         """Test08 network ls/inspect and the root-only refusal"""
@@ -419,17 +554,49 @@ class DockerCompatOutputTestCase(TestCase):
             cmdp = CmdParser()
             cmdp.parse(["udocker", "container-prune", "-f"])
             self.assertEqual(cli.do_container_prune(cmdp), 0)
-            mock_prune.assert_called_once_with(localrepo, "containers", True)
+            mock_prune.assert_called_once_with(
+                localrepo, "containers", True, until=None, labels=[])
         with patch('udocker.cli.extras.system_prune',
                    return_value=0) as mock_prune:
             cmdp = CmdParser()
             cmdp.parse(["udocker", "image", "prune", "-a", "-f"])
             self.assertEqual(cli.do_image(cmdp), 0)
-            mock_prune.assert_called_once_with(localrepo, "images", True)
+            mock_prune.assert_called_once_with(
+                localrepo, "images", True, all_images=True, dangling=None,
+                until=None, labels=[])
         cmdp = CmdParser()
         cmdp.parse(["udocker", "network", "prune", "-f"])
         with patch('udocker.cli.Msg'):
             self.assertEqual(cli.do_network(cmdp), 0)
+
+    def test_12a_prune_filters(self):
+        """Test12a prune filters reach extras and bad filters fail"""
+        localrepo = Mock()
+        cli = self._cli(localrepo)
+        with patch('udocker.cli.extras.system_prune',
+                   return_value=0) as mock_prune:
+            cmdp = CmdParser()
+            cmdp.parse(["udocker", "image", "prune", "-f",
+                        "--filter", "until=1h",
+                        "--filter=dangling=false"])
+            self.assertEqual(cli.do_image(cmdp), 0)
+            options = mock_prune.call_args[1]
+            self.assertIsNotNone(options["until"])
+            self.assertIs(options["dangling"], False)
+            self.assertFalse(options["all_images"])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            cmdp = CmdParser()
+            cmdp.parse(["udocker", "container-prune", "-f",
+                        "--filter=until=bad"])
+            self.assertEqual(cli.do_container_prune(cmdp), 1)
+        self.assertIn("invalid filter", err.getvalue())
+        with patch('udocker.cli.extras.system_prune', return_value=0):
+            for bad_filter in ("--filter=label=", "--filter=bogus=1"):
+                cmdp = CmdParser()
+                cmdp.parse(["udocker", "container-prune", "-f", bad_filter])
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(cli.do_container_prune(cmdp), 1)
 
     def test_13_ps_table_format(self):
         """Test13 ps --format 'table ...' prints docker-like columns"""
@@ -467,7 +634,7 @@ class DockerCompatOutputTestCase(TestCase):
                                              {"healthcmd": "NONE"}))
 
     def test_15_exec_p_mode(self):
-        """Test15 exec runs through the engine in P/F modes"""
+        """Test15 exec runs through the engine in P/F and S1 modes"""
         localrepo = Mock()
         localrepo.get_container_id.return_value = "CID"
         localrepo.cd_container.return_value = "/containers/CID"
@@ -496,25 +663,304 @@ class DockerCompatOutputTestCase(TestCase):
                 patch('udocker.cli.supervisor.is_running',
                       return_value=True), \
                 patch('udocker.cli.Msg'):
-            self.assertEqual(cli.do_exec(cmdp), 1)
+            self.assertEqual(cli.do_exec(cmdp), 4)
+
+    def test_15_exec_reuses_run_options(self):
+        """Test15b exec applies user, tty and the recorded run options"""
+        container_dir = self._container_dir("c1", {"status": "running"})
+        with open(os.path.join(container_dir, "runopts.json"), "w") as fp:
+            json.dump({"env": ["FOO=bar"], "hostname": "web"},
+                      fp)
+        with open(os.path.join(container_dir, "volumes.json"), "w") as fp:
+            json.dump(["/tmp:/data"], fp)
+        localrepo = Mock()
+        localrepo.get_container_id.return_value = "c1"
+        localrepo.cd_container.return_value = container_dir
+        cli = self._cli(localrepo)
+        engine = Mock()
+        engine.opt = {}
+        engine.exec_command.return_value = 0
+        exec_mode = Mock()
+        exec_mode.get_mode.return_value = "P1"
+        exec_mode.get_engine.return_value = engine
+        cmdp = CmdParser()
+        cmdp.parse(["udocker", "exec", "-u", "1000", "-t", "-i",
+                    "c1", "id"])
+        with patch('udocker.cli.ExecutionMode', return_value=exec_mode), \
+                patch('udocker.cli.supervisor.is_running',
+                      return_value=True):
+            self.assertEqual(cli.do_exec(cmdp), 0)
+        self.assertEqual(engine.opt["user"], "1000")
+        self.assertTrue(engine.opt["tty"])
+        self.assertTrue(engine.opt["interactive"])
+        self.assertEqual(engine.opt["hostname"], "web")
+        self.assertEqual(engine.opt["vol"], ["/tmp:/data"])
+        self.assertEqual(dict(list(engine.opt["env"]))["FOO"], "bar")
+
+    def test_15_run_options_roundtrip(self):
+        """Test15c run options are saved and read back for exec"""
+        container_dir = self._container_dir("c2", {"status": "created"})
+        cli = self._cli(Mock())
+        cli._save_run_options(container_dir, {
+            "env": ["A=1"], "vol": ["/tmp:/data"], "hostname": "web",
+            "hostauth": True, "dns": ["1.2.3.4"]})
+        recorded = cli._recorded_run_options(container_dir)
+        self.assertEqual(dict(list(recorded["env"]))["A"], "1")
+        self.assertEqual(recorded["hostname"], "web")
+        self.assertTrue(recorded["hostauth"])
+        self.assertEqual(recorded["dns"], ["1.2.3.4"])
+        self.assertNotIn("vol", recorded)
+        self.assertEqual(cli._saved_volumes(container_dir), [])
+        recorded = cli._recorded_run_options("/nonexistent")
+        self.assertEqual(recorded, {})
+
+    def test_15_exec_r_mode_tty(self):
+        """Test15d exec -t passes a tty to runc even without a host tty"""
+        container_dir = self._container_dir("r1", {"status": "running"})
+        localrepo = Mock()
+        localrepo.get_container_id.return_value = "r1"
+        localrepo.cd_container.return_value = container_dir
+        cli = self._cli(localrepo)
+        exec_mode = Mock()
+        exec_mode.get_mode.return_value = "R1"
+        cmdp = CmdParser()
+        cmdp.parse(["udocker", "exec", "-t", "r1", "true"])
+        with patch('udocker.cli.ExecutionMode', return_value=exec_mode), \
+                patch('udocker.cli.supervisor.is_running',
+                      return_value=True), \
+                patch.object(cli, '_runc_engine',
+                             return_value=(None, "/usr/bin/runc")), \
+                patch('udocker.cli.supervisor.exec_command',
+                      return_value=0) as mock_exec:
+            self.assertEqual(cli.do_exec(cmdp), 0)
+        self.assertTrue(mock_exec.call_args[1]["tty"])
 
     def test_16_completion(self):
-        """Test16 completion prints bash/zsh/fish scripts"""
+        """Test16 completion prints dynamic bash/zsh/fish scripts"""
         cli = self._cli(Mock())
-        for (shell, marker) in (("bash", "_udocker"),
-                                ("zsh", "#compdef udocker"),
-                                ("fish", "complete -c udocker")):
+        for (shell, markers) in (
+                ("bash", ("_udocker", "__complete", "COMP_WORDS")),
+                ("zsh", ("#compdef udocker", "__complete", "compdef")),
+                ("fish", ("complete -c udocker", "__complete",
+                          "commandline"))):
             cmdp = CmdParser()
             cmdp.parse(["udocker", "completion", shell])
             with patch('udocker.cli.Msg') as mock_msg:
                 self.assertEqual(cli.do_completion(cmdp), 0)
             out = mock_msg.return_value.out.call_args[0][0]
-            self.assertIn(marker, out)
-            self.assertIn("exec", out)
+            for marker in markers:
+                self.assertIn(marker, out)
         cmdp = CmdParser()
         cmdp.parse(["udocker", "completion", "tcsh"])
         with patch('udocker.cli.Msg'):
             self.assertEqual(cli.do_completion(cmdp), 1)
+
+    def test_17_attach(self):
+        """Test17 attach parses its flags and relays through the supervisor"""
+        localrepo = Mock()
+        localrepo.get_container_id.return_value = "CID"
+        localrepo.cd_container.return_value = "/containers/CID"
+        cli = self._cli(localrepo)
+        cmdp = CmdParser()
+        cmdp.parse(["udocker", "attach", "--no-stdin",
+                    "--detach-keys=ctrl-a", "--sig-proxy=false", "CID"])
+        with patch('udocker.cli.supervisor.attach', return_value=3) as attach:
+            self.assertEqual(cli.do_attach(cmdp), 3)
+        self.assertEqual(attach.call_args[0][0], "/containers/CID")
+        kwargs = attach.call_args[1]
+        self.assertTrue(kwargs["no_stdin"])
+        self.assertEqual(kwargs["detach_keys"], "ctrl-a")
+        self.assertFalse(kwargs["sig_proxy"])
+        self.assertTrue(callable(kwargs["kill_func"]))
+        cmdp = CmdParser()
+        cmdp.parse(["udocker", "attach", "CID"])
+        with patch('udocker.cli.supervisor.attach', return_value=0) as attach:
+            self.assertEqual(cli.do_attach(cmdp), 0)
+        kwargs = attach.call_args[1]
+        self.assertFalse(kwargs["no_stdin"])
+        self.assertEqual(kwargs["detach_keys"], "ctrl-p,ctrl-q")
+        self.assertTrue(kwargs["sig_proxy"])
+        localrepo.get_container_id.return_value = ""
+        cmdp = CmdParser()
+        cmdp.parse(["udocker", "attach", "missing"])
+        with patch('udocker.cli.Msg'):
+            self.assertEqual(cli.do_attach(cmdp), 1)
+
+    def test_18_inspect_template_blocks(self):
+        """Test18 inspect --format runs if and range blocks"""
+        cli = self._cli(Mock())
+        item = {"Name": "web", "State": {"Running": True},
+                "Config": {"Env": ["A=1", "B=2"]}}
+        cmdp = CmdParser()
+        cmdp.parse(["udocker", "inspect", "-f",
+                    "{{if .State.Running}}up{{end}} "
+                    "{{range .Config.Env}}{{println .}}{{end}}", "web"])
+        with patch.object(cli, '_inspect_one', return_value=item), \
+                patch('udocker.cli.Msg') as mock_msg:
+            self.assertEqual(cli.do_inspect(cmdp), 0)
+        out = mock_msg.return_value.out.call_args[0][0]
+        self.assertEqual(out, "up A=1\nB=2\n")
+
+
+class ManifestCommandTestCase(TestCase):
+    """docker manifest create/annotate/push/rm against a local store"""
+
+    def setUp(self):
+        Config().getconf()
+        Config().conf['location'] = ""
+        Config().conf['keystore'] = "KEYSTORE"
+        self.base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.base)
+        self.localrepo = Mock()
+        self.localrepo.topdir = self.base
+        with patch('udocker.cli.DockerIoAPI'), \
+                patch('udocker.cli.LocalFileAPI'), \
+                patch('udocker.cli.KeyStore'):
+            self.cli = UdockerCLI(self.localrepo)
+
+    def _cmdp(self, *args):
+        cmdp = CmdParser()
+        cmdp.parse(["udocker", "manifest"] + list(args))
+        return cmdp
+
+    @staticmethod
+    def _image_info(digest, arch="amd64", size=10):
+        return (digest, size,
+                "application/vnd.docker.distribution.manifest.v2+json",
+                {"schemaVersion": 2, "config": {"digest": "sha256:cfg"}})
+
+    def _create(self, *args):
+        return self.cli.do_manifest(self._cmdp("create", *args))
+
+    def test_01_create(self):
+        """Test01 create stores a descriptor with the registry digest"""
+        self.cli.dockerioapi.get_manifest_info.return_value = \
+            self._image_info("sha256:" + "a" * 64)
+        self.cli.dockerioapi.get_image_config.return_value = \
+            {"architecture": "amd64", "os": "linux"}
+        self.assertEqual(self._create("myrepo/tool:multi",
+                                      "myrepo/tool:amd64"), 0)
+        path = os.path.join(self.base, "manifests", "myrepo", "tool",
+                            "multi", "manifest.json")
+        self.assertTrue(os.path.isfile(path))
+        with open(path, "r") as filep:
+            stored = json.load(filep)
+        self.assertEqual(stored["mediaType"],
+                         "application/vnd.docker.distribution."
+                         "manifest.list.v2+json")
+        self.assertEqual(stored["manifests"][0]["digest"],
+                         "sha256:" + "a" * 64)
+        self.assertEqual(stored["manifests"][0]["platform"],
+                         {"architecture": "amd64", "os": "linux"})
+        self.assertEqual(self._create("myrepo/tool:multi",
+                                      "myrepo/tool:amd64"), 1)
+        self.assertEqual(self._create("myrepo/tool:multi",
+                                      "myrepo/tool:arm64"), 1)
+
+    def test_02_create_amend(self):
+        """Test02 --amend appends another manifest to the list"""
+        self.cli.dockerioapi.get_manifest_info.side_effect = [
+            self._image_info("sha256:" + "a" * 64),
+            self._image_info("sha256:" + "b" * 64, arch="arm64"),
+        ]
+        self.cli.dockerioapi.get_image_config.side_effect = [
+            {"architecture": "amd64", "os": "linux"},
+            {"architecture": "arm64", "os": "linux"},
+        ]
+        self.assertEqual(self._create("myrepo/tool:multi",
+                                      "myrepo/tool:amd64"), 0)
+        self.assertEqual(self._create("--amend", "myrepo/tool:multi",
+                                      "myrepo/tool:arm64"), 0)
+        stored = manifest.load(self.base, "myrepo/tool", "multi")
+        self.assertEqual(len(stored["manifests"]), 2)
+        self.assertEqual(stored["manifests"][1]["platform"]["architecture"],
+                         "arm64")
+
+    def test_03_create_refuses_list_images(self):
+        """Test03 an image that is itself a list cannot be a list entry"""
+        self.cli.dockerioapi.get_manifest_info.return_value = (
+            "sha256:" + "a" * 64, 10,
+            "application/vnd.docker.distribution.manifest.list.v2+json",
+            {"manifests": []})
+        with patch('udocker.cli.Msg'):
+            self.assertEqual(self._create("myrepo/tool:multi",
+                                          "myrepo/tool:multi"), 1)
+
+    def test_04_annotate(self):
+        """Test04 annotate rewrites the platform of a listed manifest"""
+        self.cli.dockerioapi.get_manifest_info.return_value = \
+            self._image_info("sha256:" + "a" * 64)
+        self.cli.dockerioapi.get_image_config.return_value = \
+            {"architecture": "arm", "os": "linux"}
+        self.assertEqual(self._create("myrepo/tool:multi",
+                                      "myrepo/tool:armv7"), 0)
+        self.assertEqual(self.cli.do_manifest(self._cmdp(
+            "annotate", "myrepo/tool:multi", "myrepo/tool:armv7",
+            "--variant=v7", "--os-features=sse4,neon")), 0)
+        stored = manifest.load(self.base, "myrepo/tool", "multi")
+        platform = stored["manifests"][0]["platform"]
+        self.assertEqual(platform["variant"], "v7")
+        self.assertEqual(platform["os.features"], ["sse4", "neon"])
+        with patch('udocker.cli.Msg') as mock_msg:
+            self.assertEqual(self.cli.do_manifest(self._cmdp(
+                "annotate", "myrepo/tool:multi", "myrepo/tool:armv7")), 1)
+            self.assertIn("annotation", str(mock_msg.return_value.err.call_args))
+
+    def test_05_inspect_rm(self):
+        """Test05 inspect prefers the local list and rm deletes it"""
+        self.cli.dockerioapi.get_manifest_info.return_value = \
+            self._image_info("sha256:" + "a" * 64)
+        self.cli.dockerioapi.get_image_config.return_value = \
+            {"architecture": "amd64", "os": "linux"}
+        self.assertEqual(self._create("myrepo/tool:multi",
+                                      "myrepo/tool:amd64"), 0)
+        with patch('udocker.cli.Msg') as mock_msg:
+            self.assertEqual(self.cli.do_manifest(
+                self._cmdp("inspect", "myrepo/tool:multi")), 0)
+        self.assertIn("manifests",
+                      mock_msg.return_value.out.call_args[0][0])
+        self.assertEqual(self.cli.do_manifest(
+            self._cmdp("rm", "myrepo/tool:multi")), 0)
+        self.assertFalse(os.path.isdir(os.path.join(
+            self.base, "manifests", "myrepo", "tool", "multi")))
+        with patch('udocker.cli.Msg'):
+            self.assertEqual(self.cli.do_manifest(
+                self._cmdp("rm", "myrepo/tool:multi")), 1)
+
+    def test_06_push_purge(self):
+        """Test06 push uploads the list and --purge removes the local copy"""
+        self.cli.dockerioapi.get_manifest_info.return_value = \
+            self._image_info("sha256:" + "a" * 64)
+        self.cli.dockerioapi.get_image_config.return_value = \
+            {"architecture": "amd64", "os": "linux"}
+        self.assertEqual(self._create("myrepo/tool:multi",
+                                      "myrepo/tool:amd64"), 0)
+        self.cli.dockerioapi.push_manifest_list.return_value = True
+        self.assertEqual(self.cli.do_manifest(self._cmdp(
+            "push", "--purge", "myrepo/tool:multi")), 0)
+        self.assertTrue(self.cli.dockerioapi.push_manifest_list.called)
+        self.assertFalse(os.path.isdir(os.path.join(
+            self.base, "manifests", "myrepo", "tool", "multi")))
+        with patch('udocker.cli.Msg'):
+            self.assertEqual(self.cli.do_manifest(self._cmdp(
+                "push", "myrepo/tool:multi")), 1)
+
+    def test_07_remote_inspect(self):
+        """Test07 inspect falls back to the registry for unknown lists"""
+        self.cli.dockerioapi.get_manifest.return_value = \
+            ({}, {"schemaVersion": 2, "manifests": []})
+        with patch('udocker.cli.Msg') as mock_msg:
+            self.assertEqual(self.cli.do_manifest(
+                self._cmdp("inspect", "myrepo/tool:multi")), 0)
+        self.assertIn("schemaVersion",
+                      mock_msg.return_value.out.call_args[0][0])
+
+    def test_08_invalid_subcommand(self):
+        """Test08 an unknown manifest subcommand is an error"""
+        with patch('udocker.cli.Msg'):
+            self.assertEqual(self.cli.do_manifest(
+                self._cmdp("bogus", "x")), 1)
+
 
 if __name__ == '__main__':
     main()

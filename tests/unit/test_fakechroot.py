@@ -267,6 +267,7 @@ class FakechrootEngineTestCase(TestCase):
         mock_findexe.side_effect = ["/bin/ls", ""]
         ufake = FakechrootEngine(self.local, self.xmode)
         ufake.container_root = "/ROOT"
+        ufake.opt["cmd"] = [""]
         status = ufake._run_add_script_support("/ROOT/bin/ls")
         self.assertEqual(status, ["/ROOT//bin/python"])
 
@@ -277,6 +278,7 @@ class FakechrootEngineTestCase(TestCase):
         mock_findexe.side_effect = ["/bin/ls", ""]
         ufake = FakechrootEngine(self.local, self.xmode)
         ufake.container_root = "/ROOT"
+        ufake.opt["cmd"] = [""]
         status = ufake._run_add_script_support("/ROOT/bin/ls")
         self.assertEqual(status, ["/ROOT//bin/ls"])
 

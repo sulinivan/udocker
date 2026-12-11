@@ -92,6 +92,11 @@ class VolumesTestCase(TestCase):
         self.assertEqual(self._run("volume", "create", "--label=a=b",
                                    "v2")[0], 0)
         self.assertEqual(self.repo.get_volume("v2")["Labels"], {"a": "b"})
+        self.assertEqual(self._run("volume", "create", "--label", "c=d",
+                                   "v3")[0], 0)
+        self.assertEqual(self.repo.get_volume("v3")["Labels"], {"c": "d"})
+        self.assertEqual(self._run("volume", "create", "--label", "c",
+                                   "bad")[0], 1)
         status, out, dummy = self._run("volume", "create")
         self.assertEqual(status, 0)
         self.assertTrue(self.repo.is_volume(out.strip()))
@@ -110,15 +115,33 @@ class VolumesTestCase(TestCase):
         self.assertEqual(self.repo.get_volumes_list(), [])
 
     def test_05_cli_prune(self):
-        """Test05 prune removes only unreferenced volumes"""
+        """Test05 prune removes anonymous volumes, named ones with --all"""
         self.assertTrue(self.repo.create_volume("used"))
         self.assertTrue(self.repo.create_volume("unused"))
+        anonymous = "a" * 64
+        self.assertTrue(self.repo.create_volume(anonymous))
         self._container("cid", ["used:/data"])
         status, out, dummy = self._run("volume", "prune", "-f")
+        self.assertEqual(status, 0)
+        self.assertNotIn("unused", out)
+        self.assertTrue(self.repo.is_volume("unused"))
+        self.assertFalse(self.repo.is_volume(anonymous))
+        status, out, dummy = self._run("volume", "prune", "-f", "--all")
         self.assertEqual(status, 0)
         self.assertIn("unused", out)
         self.assertTrue(self.repo.is_volume("used"))
         self.assertFalse(self.repo.is_volume("unused"))
+
+    def test_07_cli_refusals(self):
+        """Test07 cluster only volume operations are refused explicitly"""
+        status, dummy, err = self._run("volume", "update", "v1")
+        self.assertEqual(status, 1)
+        self.assertIn("cluster volumes", err)
+        for name in ("a" * 64, "My_vol"):
+            self.assertEqual(self.repo.is_anonymous_volume(name),
+                             name == "a" * 64)
+        self.assertFalse(self.repo.is_anonymous_volume("unused"))
+        self.assertFalse(self.repo.is_anonymous_volume(""))
 
     def test_06_engine_resolves_named_volume(self):
         """Test06 engine turns name:/path into the repository bind mount"""

@@ -44,6 +44,27 @@ class Uvolume(object):
             return cont_dir
         return cont_dir + ":" + field
 
+    @property
+    def anonymous(self):
+        """True when the binding names only a container path (docker -v /x)"""
+        (source, separator, tail) = self.volume.partition(":")
+        if not separator:
+            return source.startswith("/")
+        if not source:
+            return True
+        if not source.startswith("/"):
+            return False
+        return all(part.strip() in VOLUME_MODES for part in tail.split(","))
+
+    def anonymous_spec(self):
+        """The container path and mode of an anonymous volume binding"""
+        (source, separator, tail) = self.volume.partition(":")
+        if not separator:
+            return source
+        if not source:
+            return tail
+        return source + ":" + tail
+
     def split(self):
         """Split host_path:container_path[:mode] into a (host, container) pair"""
         try:

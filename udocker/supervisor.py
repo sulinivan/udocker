@@ -7,14 +7,19 @@ and without a system daemon.
 """
 
 import calendar
+import fcntl
 import os
 import signal
+import stat
+import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
 import json
 import re
+import tty
 from datetime import datetime, timezone
 
 from udocker.msg import Msg
@@ -30,6 +35,14 @@ TS_LOG_NAME = os.path.join("logs", "container.ts")
 STOPPING_NAME = "stopping"
 HEALTH_NAME = "health.json"
 HEALTH_CONFIG_NAME = "health-config.json"
+STDIN_NAME = "attach.in"
+UPDATE_NAME = "update.json"
+
+# docker detach key sequence: Ctrl-P Ctrl-Q
+DETACH_KEYS = "ctrl-p,ctrl-q"
+
+# signals proxied by attach --sig-proxy (docker's behaviour)
+PROXY_SIGNALS = ("SIGINT", "SIGTERM", "SIGQUIT", "SIGHUP")
 
 
 def log_path(container_dir):
@@ -56,13 +69,14 @@ def read_conf(container_dir):
     return _read_json(os.path.join(container_dir, CONF_NAME))
 
 
-def write_conf(container_dir, argv, log, rm=False):
+def write_conf(container_dir, argv, log, rm=False, stdin=False):
     """Persist what is needed to start the container again"""
     conf = {
         "argv": list(argv),
         "log": log,
         "runc_id": runc_container_id(os.path.basename(container_dir)),
         "rm": bool(rm),
+        "stdin": bool(stdin),
     }
     try:
         with open(os.path.join(container_dir, CONF_NAME), "w") as filep:
@@ -70,6 +84,30 @@ def write_conf(container_dir, argv, log, rm=False):
     except (IOError, OSError, ValueError, TypeError):
         return False
     return True
+
+
+def read_update(container_dir):
+    """Resource limits saved by `udocker update`, empty when absent"""
+    return _read_json_file(os.path.join(container_dir, UPDATE_NAME))
+
+
+def write_update(container_dir, changes):
+    """Merge resource limits saved by `udocker update`"""
+    update = read_update(container_dir)
+    update.update(changes)
+    _write_json_file(os.path.join(container_dir, UPDATE_NAME), update)
+
+
+def clear_update(container_dir, keys):
+    """Forget the saved update values for the given keys"""
+    update = read_update(container_dir)
+    changed = False
+    for key in keys:
+        if key in update:
+            update.pop(key)
+            changed = True
+    if changed:
+        _write_json_file(os.path.join(container_dir, UPDATE_NAME), update)
 
 
 def is_running(container_dir):
@@ -194,10 +232,46 @@ def wait_running(container_dir, proc=None, timeout=15):
     return False
 
 
-def spawn(container_id, container_dir, argv, truncate=True, timeout=15):
+def stdin_path(container_dir):
+    """Fifo through which attach feeds the container stdin"""
+    return os.path.join(container_dir, STDIN_NAME)
+
+
+def _interactive_argv(argv):
+    """Does the monitor command line keep the container stdin open (-i)"""
+    for token in argv or []:
+        token = str(token)
+        if token in ("-i", "--interactive"):
+            return True
+        if (token.startswith("-") and not token.startswith("--") and
+                "i" in token[1:]):
+            return True
+    return False
+
+
+def _open_stdin_fifo(container_dir):
+    """Create and open the stdin fifo read-write, None when impossible"""
+    path = stdin_path(container_dir)
+    try:
+        if os.path.exists(path) and not stat.S_ISFIFO(os.stat(path).st_mode):
+            os.remove(path)
+        if not os.path.exists(path):
+            os.mkfifo(path, 0o600)
+        # read-write: the monitor keeps its own writer, so the container
+        # reading stdin blocks instead of seeing EOF between attaches
+        return os.open(path, os.O_RDWR)
+    except (IOError, OSError, AttributeError) as error:
+        Msg().err("Warning: cannot create the container stdin channel:",
+                  str(error), l=Msg.WAR)
+        return None
+
+
+def spawn(container_id, container_dir, argv, truncate=True, timeout=15,
+          interactive=None):
     """Start the monitor process for a container.
     argv is the udocker command line without the program name and
-    without the detach option.
+    without the detach option. interactive keeps stdin open for attach;
+    when None it is derived from -i in argv.
     """
     state_path = os.path.join(container_dir, STATE_NAME)
     try:
@@ -212,19 +286,31 @@ def spawn(container_id, container_dir, argv, truncate=True, timeout=15):
     except (IOError, OSError) as error:
         Msg().err("Error: cannot open container log:", str(error))
         return False
+    stdin_fd = None
+    if interactive is None:
+        interactive = _interactive_argv(argv)
+    if interactive:
+        stdin_fd = _open_stdin_fifo(container_dir)
     devnull = _devnull()
     cmd = [sys.executable, "-m", "udocker.maincmd"] + list(argv)
     kwargs = _popen_kwargs()
     try:
-        proc = subprocess.Popen(cmd, stdin=devnull, stdout=logf, stderr=logf,
+        proc = subprocess.Popen(cmd, stdin=(devnull if stdin_fd is None
+                                            else stdin_fd),
+                                stdout=logf, stderr=logf,
                                 close_fds=True, **kwargs)
     except (OSError, ValueError) as error:
         Msg().err("Error: starting container monitor:", str(error))
         return False
     finally:
         devnull.close()
+        if stdin_fd is not None:
+            try:
+                os.close(stdin_fd)
+            except OSError:
+                pass
         logf.close()
-    write_conf(container_dir, argv, log)
+    write_conf(container_dir, argv, log, stdin=stdin_fd is not None)
     if wait_running(container_dir, proc, timeout):
         return True
     # a very short command can exit before the parent observes "running":
@@ -494,7 +580,7 @@ def _find_group(container_dir, name):
 
 def exec_command(container_dir, executable, command,
                  user=None, workdir=None, env_vars=None, tty=False,
-                 topdir="", capture=False):
+                 topdir="", capture=False, no_new_privs=False):
     """Execute a command inside a running container with runc exec"""
     rid = runc_container_id(os.path.basename(container_dir))
     args = [executable, "--root", container_dir, "exec"]
@@ -506,6 +592,8 @@ def exec_command(container_dir, executable, command,
         args.extend(["--env", item])
     if tty:
         args.append("--tty")
+    if no_new_privs:
+        args.append("--no-new-privs")
     args.append(rid)
     args.extend(command)
     Msg().out("Debug: runc exec:", " ".join(args), l=Msg.DBG)
@@ -623,6 +711,343 @@ def logs(container_dir, follow=False, tail=None, since=None, until=None,
             time.sleep(0.2)
     finally:
         filep.close()
+
+
+def parse_detach_keys(spec=None):
+    """Translate docker's --detach-keys into the byte sequence it means
+
+    Accepted forms are the docker ones: comma separated keys, each either
+    a single character or a ctrl-<character> combination.
+    """
+    sequence = b""
+    for part in str(spec if spec is not None else DETACH_KEYS).split(","):
+        part = part.strip()
+        if part.lower().startswith("ctrl-"):
+            char = part[5:]
+            if len(char) != 1:
+                raise ValueError("'%s' is not a ctrl-<character> key" % part)
+            sequence += bytes(bytearray([ord(char.upper()) & 0x1f]))
+        elif len(part) == 1:
+            sequence += part.encode("utf-8")
+        else:
+            raise ValueError("'%s' is not a single character" % part)
+    if not sequence:
+        raise ValueError("empty detach key sequence")
+    return sequence
+
+
+class DetachMatcher(object):
+    """Byte level matcher for the docker detach key sequence
+
+    Bytes that may be the beginning of the sequence are held back, so a
+    partially typed sequence is not sent to the container unless it breaks.
+    """
+
+    def __init__(self, sequence):
+        self.sequence = sequence
+        self.held = b""
+        self.triggered = False
+
+    def feed(self, data):
+        """Return the bytes to forward; triggered is set on a full match"""
+        output = b""
+        for pos in range(len(data)):
+            char = data[pos:pos + 1]
+            attempt = self.held + char
+            if self.sequence.startswith(attempt):
+                self.held = attempt
+                if self.held == self.sequence:
+                    self.held = b""
+                    self.triggered = True
+                    break
+                continue
+            if self.sequence.startswith(char):
+                output += self.held
+                self.held = char
+            else:
+                output += self.held + char
+                self.held = b""
+        return output
+
+
+def _attach_stdin_fd(container_dir):
+    """Open the monitor stdin fifo for writing, None when not available"""
+    try:
+        fd = os.open(stdin_path(container_dir), os.O_WRONLY | os.O_NONBLOCK)
+    except (IOError, OSError):
+        return None
+    try:
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
+    except (IOError, OSError, AttributeError):
+        pass
+    return fd
+
+
+def _write_all(fd, data):
+    """Write all bytes to a blocking descriptor, False on error"""
+    while data:
+        try:
+            written = os.write(fd, data)
+        except (IOError, OSError):
+            return False
+        if written <= 0:
+            return False
+        data = data[written:]
+    return True
+
+
+def _relay_stdin(fd, matcher, detached):
+    """Copy the local stdin into the container stdin fifo"""
+    try:
+        local_fd = sys.stdin.fileno()
+    except (AttributeError, IOError, OSError, ValueError):
+        return
+    while not detached.is_set():
+        try:
+            data = os.read(local_fd, 1024)
+        except (IOError, OSError, ValueError):
+            return
+        if not data:
+            return
+        payload = matcher.feed(data)
+        if fd is not None and payload and not _write_all(fd, payload):
+            return
+        if matcher.triggered:
+            detached.set()
+            return
+
+
+def _stopped_exit_code(state, last_signal=None):
+    """Exit code of a stopped container for attach
+
+    A monitor interrupted by a signal records no exit code; docker would
+    report 128+signal, so the signal proxied by attach is used, with SIGINT
+    as the default for an interrupted monitor.
+    """
+    status = state.get("exitcode")
+    if status is not None:
+        return status
+    number = _signal_number(last_signal) if last_signal else None
+    if number:
+        return 128 + number
+    if state.get("status") == "interrupted":
+        return 130
+    return 1
+
+
+RESIZE_NAME = "resize"
+
+
+def resize_path(container_dir):
+    """Path of the terminal size channel read by the container pty"""
+    return os.path.join(container_dir, RESIZE_NAME)
+
+
+def terminal_size():
+    """(columns, rows) of this terminal, None when there is none"""
+    for stream in (sys.stdout, sys.stdin):
+        try:
+            packed = fcntl.ioctl(stream.fileno(), termios.TIOCGWINSZ,
+                                 struct.pack("HHHH", 0, 0, 0, 0))
+            (rows, columns, dummy, dummy2) = struct.unpack("HHHH", packed)
+        except (IOError, OSError, AttributeError, ValueError, struct.error):
+            continue
+        if rows and columns:
+            return (columns, rows)
+    return None
+
+
+def write_resize(container_dir, last=None):
+    """Publish this terminal size for the container pty, last when equal"""
+    size = terminal_size()
+    if not size:
+        return last
+    payload = "%dx%d" % size
+    if payload == last:
+        return last
+    try:
+        with open(resize_path(container_dir), "w") as filep:
+            filep.write(payload)
+    except (IOError, OSError):
+        return last
+    return payload
+
+
+def replay_log(container_dir, offset=0):
+    """Print the container log from offset and return its exit code"""
+    try:
+        logf = open(log_path(container_dir), "rb")
+    except (IOError, OSError):
+        logf = None
+    if logf is not None:
+        try:
+            logf.seek(offset)
+            stream = getattr(sys.stdout, "buffer", sys.stdout)
+            while True:
+                chunk = logf.read(65536)
+                if not chunk:
+                    break
+                stream.write(chunk)
+            stream.flush()
+        except (IOError, OSError, ValueError):
+            pass
+        finally:
+            logf.close()
+    state = read_state(container_dir)
+    try:
+        return int(state.get("exitcode") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def attach(container_dir, no_stdin=False, detach_keys=DETACH_KEYS,
+           sig_proxy=True, kill_func=None, offset=None,
+           replay_exited=False):
+    """Relay the stdio of a detached container to this terminal
+
+    Output is followed from the container log (docker attach does not
+    replay history), stdin is written to the fifo the monitor keeps open
+    for containers started with -i.  Returns the container exit code, or
+    0 when the detach key sequence was typed.
+    """
+    conf = read_conf(container_dir)
+    if not conf:
+        Msg().err("Error: container was not started with -d;"
+                  " attach needs the container monitor")
+        return 1
+    if not is_running(container_dir):
+        if replay_exited:
+            return replay_log(container_dir, offset or 0)
+        Msg().err("Error: container is not running")
+        return 1
+    try:
+        keys = parse_detach_keys(detach_keys)
+    except ValueError as error:
+        Msg().err("Error: invalid --detach-keys:", str(error))
+        return 1
+    log = log_path(container_dir)
+    try:
+        logf = open(log, "rb")
+    except (IOError, OSError):
+        Msg().err("Error: no output available for this container")
+        return 1
+    detached = threading.Event()
+    matcher = DetachMatcher(keys)
+    stdin_fd = None
+    saved_term = None
+    if not no_stdin and sys.stdin.isatty():
+        # raw mode before the reader starts, so detach keys typed right
+        # away are not held back by the canonical line discipline
+        try:
+            saved_term = termios.tcgetattr(sys.stdin.fileno())
+            tty.setraw(sys.stdin.fileno())
+        except (termios.error, IOError, OSError, ValueError):
+            saved_term = None
+    if not no_stdin:
+        if conf.get("stdin"):
+            stdin_fd = _attach_stdin_fd(container_dir)
+            if stdin_fd is None:
+                Msg().out("Warning: container stdin is not available",
+                          l=Msg.WAR)
+        else:
+            Msg().out("Debug: container stdin is closed; run with -i to"
+                      " keep it open", l=Msg.DBG)
+        threading.Thread(target=_relay_stdin,
+                         args=(stdin_fd, matcher, detached),
+                         daemon=True).start()
+    pending = []
+    saved_signal = {}
+    resized = []
+
+    def resize_handler(dummy_signum, dummy_frame):
+        resized.append(True)
+
+    try:
+        saved_signal[signal.SIGWINCH] = signal.signal(signal.SIGWINCH,
+                                                      resize_handler)
+    except (OSError, ValueError, RuntimeError, AttributeError):
+        pass
+    last_resize = write_resize(container_dir)
+    if kill_func is not None:
+        for name in PROXY_SIGNALS:
+            number = getattr(signal, name, None)
+            if number is None:
+                continue
+
+            def handler(dummy_signum, dummy_frame, name=name):
+                pending.append(name)
+
+            try:
+                saved_signal[number] = signal.signal(number, handler)
+            except (OSError, ValueError, RuntimeError):
+                pass
+    status = None
+    last_signal = None
+    try:
+        if offset is None:
+            logf.seek(0, os.SEEK_END)
+        else:
+            logf.seek(offset)
+        offset = logf.tell()
+        while True:
+            while pending:
+                name = pending.pop(0)
+                if not sig_proxy:
+                    continue
+                last_signal = name
+                try:
+                    kill_func(last_signal)
+                except (OSError, ValueError):
+                    pass
+            if resized:
+                resized.clear()
+                last_resize = write_resize(container_dir, last_resize)
+            if detached.is_set():
+                status = 0
+                break
+            size = FileSize(log)
+            if size > offset:
+                logf.seek(offset)
+                data = logf.read()
+                offset += len(data)
+                _write_bytes(data)
+            if not is_running(container_dir):
+                before = read_state(container_dir)
+                state = reconcile(container_dir)
+                if FileSize(log) <= offset:
+                    if last_signal and before.get("exitcode") is None:
+                        # the signal proxied by attach killed the monitor
+                        # before it could record an exit code: report what
+                        # docker would, 128+signal
+                        number = _signal_number(last_signal)
+                        status = 128 + number if number else 1
+                    else:
+                        status = _stopped_exit_code(state, last_signal)
+                    break
+            time.sleep(0.1)
+    finally:
+        if saved_term is not None:
+            try:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN,
+                                  saved_term)
+            except (termios.error, IOError, OSError, ValueError):
+                pass
+        for number in saved_signal:
+            try:
+                signal.signal(number, saved_signal[number])
+            except (OSError, ValueError, RuntimeError):
+                pass
+        logf.close()
+        if stdin_fd is not None:
+            try:
+                os.close(stdin_fd)
+            except OSError:
+                pass
+    try:
+        return int(status or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 class LogTee(object):
@@ -777,15 +1202,26 @@ def _health_command(test):
     return test[1:]
 
 
-def healthcheck_once(container_dir, executable, topdir=""):
-    """Run one healthcheck, update health.json, return the new status"""
+def healthcheck_once(container_dir, runner, topdir=""):
+    """Run one healthcheck, update health.json, return the new status
+
+    runner is the runc executable for Rn modes, or a callable taking the
+    command and returning (exit code, output) for the P/F exec path.
+    """
     config = health_config(container_dir)
     command = _health_command(config.get("Test"))
     if not command:
         return ""
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    (exit_code, output) = exec_command(container_dir, executable, command,
-                                       topdir=topdir, capture=True)
+    if callable(runner):
+        (exit_code, output) = runner(command)
+    else:
+        options = _read_json_file(os.path.join(container_dir, "runopts.json"))
+        no_new_privs = bool(isinstance(options, dict)
+                            and options.get("nonewprivs"))
+        (exit_code, output) = exec_command(container_dir, runner, command,
+                                           topdir=topdir, capture=True,
+                                           no_new_privs=no_new_privs)
     previous = health_status(container_dir)
     log = previous.get("Log")
     if not isinstance(log, list):
@@ -827,7 +1263,7 @@ def healthcheck_once(container_dir, executable, topdir=""):
     return status
 
 
-def healthcheck_loop(container_dir, executable, topdir="", stop_event=None):
+def healthcheck_loop(container_dir, runner, topdir="", stop_event=None):
     """Run healthchecks until the container stops or stop_event is set"""
     config = health_config(container_dir)
     if not _health_command(config.get("Test")):
@@ -842,7 +1278,7 @@ def healthcheck_loop(container_dir, executable, topdir="", stop_event=None):
         if read_state(container_dir).get("status") not in ("running",
                                                           "paused"):
             return
-        healthcheck_once(container_dir, executable, topdir)
+        healthcheck_once(container_dir, runner, topdir)
         deadline = time.time() + interval
         while time.time() < deadline:
             if stop_event is not None and stop_event.is_set():

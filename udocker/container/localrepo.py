@@ -15,6 +15,7 @@ from udocker.helper.osinfo import OSInfo
 from udocker.utils.fileutil import FileUtil
 from udocker.utils.chksum import ChkSUM
 from udocker.utils.uprocess import Uprocess
+from udocker.tools import container_hex_id
 
 
 class LocalRepository(object):
@@ -42,7 +43,6 @@ class LocalRepository(object):
         self.layersdir = Config.conf['layersdir']
         self.containersdir = Config.conf['containersdir']
         self.volumesdir = Config.conf['volumesdir']
-        self.homedir = Config.conf['homedir']
 
         if not self.bindir:
             self.bindir = self.topdir + "/bin"
@@ -90,8 +90,6 @@ class LocalRepository(object):
                 os.makedirs(self.libdir)
             if not os.path.exists(self.docdir):
                 os.makedirs(self.docdir)
-            if not (Config.conf['keystore'].startswith("/") or os.path.exists(self.homedir)):
-                os.makedirs(self.homedir)
         except (IOError, OSError):
             return False
         return True
@@ -258,6 +256,17 @@ class LocalRepository(object):
             return False
         return FileUtil(volume_dir).remove(force=True, recursive=True)
 
+    @staticmethod
+    def is_anonymous_volume(name):
+        """True for a volume created by a run without a name
+
+        Anonymous volumes get the sha256 of the container and the
+        container path as their name, see
+        ExecutionEngineCommon._anonymous_volume_name
+        """
+        return bool(name) and len(name) == 64 and \
+            all(char in "0123456789abcdef" for char in name)
+
     def get_volume_size(self, name):
         """Size in MiB of the data of a named volume"""
         try:
@@ -384,13 +393,26 @@ class LocalRepository(object):
         return False
 
     def get_container_id(self, container_name):
-        """From a container name obtain its container_id"""
+        """From a container name or docker-like id obtain its container_id"""
         if container_name:
             pathname = self.containersdir + "/" + container_name
             if os.path.islink(pathname):
                 return os.path.basename(os.readlink(pathname))
             if os.path.isdir(pathname):
                 return container_name
+            prefix = str(container_name).lower()
+            if 0 < len(prefix) <= 64 and \
+                    all(char in "0123456789abcdef" for char in prefix):
+                matches = []
+                if os.path.isdir(self.containersdir):
+                    for fname in os.listdir(self.containersdir):
+                        container_dir = self.containersdir + "/" + fname
+                        if os.path.isdir(container_dir) and \
+                                not os.path.islink(container_dir) and \
+                                container_hex_id(fname).startswith(prefix):
+                            matches.append(fname)
+                if len(matches) == 1:
+                    return matches[0]
 
         return ""
 
@@ -562,6 +584,15 @@ class LocalRepository(object):
                     size = FileUtil(filename).size()
                     layers_list.append((filename, size))
         return layers_list
+
+    def get_image_digest(self, imagerepo, tag):
+        """Registry digest stored for an image TAG, empty when unknown"""
+        digest = FileUtil(self.reposdir + "/" + imagerepo + "/" + tag +
+                          "/digest").get1stline("r")
+        if not isinstance(digest, str) or not re.match(
+                r"^sha256:[0-9a-f]{64}$", digest):
+            return ""
+        return digest
 
     def add_image_layer(self, filename, linkname=None):
         """Add a layer to an image TAG"""
@@ -812,7 +843,7 @@ class LocalRepository(object):
                         Msg().out("Warning: unknown file in layer:", f_path,
                                   l=Msg.WAR)
                 elif fname in ("TAG", "v1", "v2", "PROTECT", "container.json",
-                               "ancestry", "manifest"):
+                               "ancestry", "manifest", "digest"):
                     pass
 
                 else:

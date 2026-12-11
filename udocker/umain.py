@@ -3,12 +3,16 @@
 
 import os
 import sys
+from udocker import compose
 from udocker import compat
+from udocker import help as help_page
 from udocker.msg import Msg
 from udocker.cmdparser import CmdParser
 from udocker.config import Config
 from udocker.container.localrepo import LocalRepository
-from udocker.cli import UdockerCLI
+from udocker.cli import PROGRAM_NAME, UdockerCLI
+from udocker.cli import DOCKER_ARITY, docker_flag_error
+from udocker.cli import docker_usage_error
 
 
 # docker command groups and their udocker equivalents. The group syntax is
@@ -59,11 +63,6 @@ DAEMON_ONLY = {
     "builder": "buildx builders need a Docker daemon",
 }
 
-NOT_ROOTLESS = {
-    "attach": "attaching to the container stdio needs a pty relay;"
-              " use: exec -it <container> <command>",
-}
-
 # short options that are always boolean, safe to split out of a combined
 # group such as -aq or -it
 SHORT_FLAGS = "aqitdmslDPTV"
@@ -107,7 +106,7 @@ def expand_compat_argv(argv):
             return argv
         subcmd = argv[index + 1]
         if subcmd in ("-h", "--help", "help"):
-            return argv[:index] + ["help"]
+            return argv[:index] + ["help", token]
         target = group.get(subcmd)
         if target is None:
             return argv
@@ -123,6 +122,68 @@ class UMain(object):
     STATUS_OK = 0
     STATUS_ERROR = 1
 
+    GLOBAL_FLAGS = ("-D", "--debug", "-q", "--quiet", "--insecure",
+                    "--repo=", "--config=", "-V", "-v",
+                    "--version", "--help", "-h")
+    PATH_FLAGS = ("--repo", "--config", "--file", "--env-file",
+                  "--volume", "--mount", "--cidfile", "--label-file",
+                  "--iidfile", "--output", "--project-directory")
+    PATH_FLAG_WORDS = ("-o", "--output", "--file", "--env-file",
+                       "--volume", "-v", "--mount", "--cidfile",
+                       "--label-file", "--iidfile", "--project-directory")
+    CONTAINER_ARGS = ("attach", "clone", "commit", "cp", "diff", "exec",
+                      "export", "inspect", "kill", "logs", "name", "pause",
+                      "port", "protect", "rename", "restart", "rm",
+                      "rmname", "start", "stats", "stop", "top", "unpause",
+                      "unprotect", "update", "wait")
+    IMAGE_ARGS = ("create", "history", "import", "inspect", "manifest",
+                  "pull", "push", "rmi", "run", "save", "tag", "verify")
+    ONE_CONTAINER = ("attach", "clone", "commit", "diff", "exec", "export",
+                     "name", "port", "rename", "rmname", "top", "update")
+    ONE_IMAGE = ("create", "history", "pull", "push", "save", "tag",
+                 "verify")
+    EXECMODES = ("P1", "P2", "F1", "F2", "F3", "F4", "R1", "R2", "R3",
+                 "S1")
+    NO_FILE_COMPLETION = 4
+    FILE_COMPLETION = 0
+    COMPOSE_NO_SERVICE_PAGES = ("cp", "ls", "version", "volumes")
+    COMPOSE_ONE_SERVICE = ("commit", "exec", "export", "port", "run")
+
+    COMMAND_METHODS = {
+        "search": "do_search", "help": "do_help",
+        "images": "do_images", "pull": "do_pull",
+        "create": "do_create", "ps": "do_ps",
+        "run": "do_run", "version": "do_version",
+        "rmi": "do_rmi", "mkrepo": "do_mkrepo",
+        "import": "do_import", "load": "do_load",
+        "export": "do_export", "clone": "do_clone",
+        "protect": "do_protect", "rm": "do_rm",
+        "name": "do_name", "rmname": "do_rmname",
+        "verify": "do_verify", "logout": "do_logout",
+        "unprotect": "do_unprotect", "rename": "do_rename",
+        "showconf": "do_showconf", "save": "do_save",
+        "inspect": "do_inspect", "login": "do_login",
+        "setup": "do_setup", "install": "do_install",
+        "tag": "do_tag", "manifest": "do_manifest",
+        "build": "do_build", "commit": "do_commit",
+        "history": "do_history", "cp": "do_cp",
+        "push": "do_push", "start": "do_start",
+        "stop": "do_stop", "restart": "do_restart",
+        "kill": "do_kill", "exec": "do_exec",
+        "attach": "do_attach",
+        "logs": "do_logs", "wait": "do_wait",
+        "top": "do_top", "stats": "do_stats",
+        "diff": "do_diff", "port": "do_port",
+        "system": "do_system", "image": "do_image",
+        "prune": "do_prune", "compose": "do_compose",
+        "volume": "do_volume", "info": "do_info",
+        "network": "do_network", "events": "do_events",
+        "update": "do_update",
+        "container-prune": "do_container_prune",
+        "completion": "do_completion",
+        "pause": "do_pause", "unpause": "do_unpause",
+    }
+
     def __init__(self, argv):
         """Initialize variables of the class"""
         self.argv = argv
@@ -134,9 +195,8 @@ class UMain(object):
         """Prepare configuration, parse and execute the command line"""
         self.cmdp = CmdParser()
         self.cmdp.parse(self.argv)
-        allow_root = self.cmdp.get("--allow-root", "GEN_OPT")
-        if not (os.geteuid() or allow_root):
-            Msg().err("Error: do not run as root !")
+        if os.geteuid() == 0:
+            Msg().err("Error: do not run as root: udocker is rootless only")
             sys.exit(self.STATUS_ERROR)
 
         if self.cmdp.get("--config=", "GEN_OPT"):
@@ -162,7 +222,20 @@ class UMain(object):
             topdir = os.path.expandvars(os.path.expanduser(topdir))
             Config.conf['topdir'] = topdir
         self.local = LocalRepository()
-        if not self.local.is_repo():
+        # informational commands never need the repository (docker --version
+        # and docker info work without any daemon state either)
+        help_request = (self.cmdp.get("--help", "CMD_OPT") or
+                        (self.cmdp.get("-h", "CMD_OPT") and
+                         self.cmdp.get("", "CMD") not in ("run", "create")))
+        informational = (help_request or
+                         self.cmdp.get("", "CMD") in
+                         ("version", "info", "help") or
+                         self.cmdp.get("-V", "GEN_OPT") or
+                         self.cmdp.get("-v", "GEN_OPT") or
+                         self.cmdp.get("--version", "GEN_OPT") or
+                         self.cmdp.get("-h", "GEN_OPT") or
+                         self.cmdp.get("--help", "GEN_OPT"))
+        if not self.local.is_repo() and not informational:
             topdir = Config.conf['topdir']
             occupied = []
             if repo_given and os.path.isdir(topdir):
@@ -180,8 +253,413 @@ class UMain(object):
 
         self.cli = UdockerCLI(self.local)
 
+    def _command_docstrings(self):
+        """Help text of every command, used to derive its flags"""
+        docstrings = {}
+        for (name, method) in self.COMMAND_METHODS.items():
+            function = getattr(UdockerCLI, method, None)
+            docstrings[name] = (function.__doc__ or "") if function else ""
+        return docstrings
+
+    @staticmethod
+    def _usage_subcommands(group, docstring):
+        """Subcommands listed in the usage lines of a group help text"""
+        found = []
+        for line in (docstring or "").splitlines():
+            words = line.strip().split()
+            if len(words) < 2 or words[0] != group:
+                continue
+            for sub in words[1].split("|"):
+                if sub[:1].isalpha() and sub not in found:
+                    found.append(sub)
+        return found
+
+    def _completion_groups(self, docstrings):
+        """Group -> {subcommand: command owning its flags and arguments}"""
+        groups = {}
+        for (group, table) in COMPAT_GROUPS.items():
+            groups[group] = {sub: target[0] for (sub, target) in
+                             table.items()}
+            for sub in self._usage_subcommands(group,
+                                               docstrings.get(group, "")):
+                groups[group].setdefault(sub, group)
+        for group in ("volume", "network", "manifest"):
+            groups[group] = {sub: group for sub in
+                             self._usage_subcommands(
+                                 group, docstrings.get(group, ""))}
+        groups["compose"] = {page: "compose" for page in compose.HANDLERS}
+        return groups
+
+    @staticmethod
+    def _usage_flags(docstring):
+        """Option names listed at the start of the help lines"""
+        flags = []
+        for line in (docstring or "").splitlines():
+            text = line.strip()
+            if not text.startswith("-"):
+                continue
+            for part in text.split(":", 1)[0].split(","):
+                words = part.strip().split("=", 1)[0].split()
+                if not words:
+                    continue
+                name = words[0]
+                if name.startswith("-") and name.strip("-") and \
+                        name not in flags:
+                    flags.append(name)
+        return flags
+
+    @staticmethod
+    def _compose_flags(page):
+        """Flags of one docker compose command page"""
+        flags = ["--help", "-h"]
+        flags.extend(sorted(compose.DOCKER_OPTIONS[""]))
+        flags.extend(sorted(compose.SHORT_ALIASES[""]))
+        aliases = compose.SHORT_ALIASES.get(page, {})
+        table = compose.DOCKER_OPTIONS.get(page, {})
+        for name in sorted(table) + sorted(aliases):
+            long_name = aliases.get(name, name)
+            if (page, long_name) in compose.ROOT_ONLY_OPTIONS or \
+                    (page, long_name) in compose.NOT_APPLICABLE_OPTIONS:
+                continue
+            flags.append(name)
+        return flags
+
+    def _command_flags(self, command, page, docstrings):
+        """Flags offered for a command, including --help"""
+        if command == "compose":
+            return self._compose_flags(page)
+        flags = ["--help", "-h"]
+        flags.extend(self._usage_flags(docstrings.get(command, "")))
+        if command == "create":
+            for flag in self._usage_flags(docstrings.get("run", "")):
+                if flag not in flags:
+                    flags.append(flag)
+        return flags
+
+    @staticmethod
+    def _matching(items, prefix):
+        """Candidates that start with the typed word, order preserved"""
+        found = []
+        for item in items:
+            if item.startswith(prefix) and item not in found:
+                found.append(item)
+        return found
+
+    def _command_names(self):
+        """Top level commands that make sense on the command line"""
+        names = set(self.COMMAND_METHODS)
+        names.update(COMPAT_GROUPS)
+        names.discard("container-prune")
+        return sorted(names)
+
+    @staticmethod
+    def _container_names(repo):
+        """Container names and ids for completion"""
+        names = []
+        if repo is None:
+            return names
+        for (container_id, dummy, aliases) in \
+                repo.get_containers_list(False):
+            names.extend(aliases or [])
+            names.append(container_id)
+            names.append(container_id[:12])
+        return names
+
+    @staticmethod
+    def _image_names(repo):
+        """Image references for completion"""
+        names = []
+        if repo is None:
+            return names
+        for (imagerepo, tag) in repo.get_imagerepos():
+            names.append(imagerepo + ":" + tag)
+            names.append(imagerepo)
+        return names
+
+    @staticmethod
+    def _split_command(typed):
+        """Split the typed words into the command and its arguments"""
+        skip = ("-D", "--debug", "-q", "--quiet", "--insecure",
+                "-V", "--version", "-h", "--help")
+        index = 0
+        while index < len(typed):
+            word = typed[index]
+            if word in skip or word.startswith("--repo=") or \
+                    word.startswith("--config="):
+                index += 1
+                continue
+            return (word, typed[index + 1:])
+        return ("", [])
+
+    def _argument_candidates(self, command, page, rest, current, repo):
+        """Positional candidates of one command"""
+        args = [word for word in rest if not word.startswith("-")]
+        if command == "build":
+            return ([], self.FILE_COMPLETION)
+        if command == "import":
+            if args:
+                names = self._image_names(repo)
+                return (self._matching(names, current),
+                        self.NO_FILE_COMPLETION)
+            return ([], self.FILE_COMPLETION)
+        if command == "cp":
+            names = self._container_names(repo)
+            return (self._matching(names, current),
+                    self.FILE_COMPLETION)
+        if command == "load":
+            if rest and rest[-1] in ("-i", "--input"):
+                return ([], self.FILE_COMPLETION)
+            return ([], self.NO_FILE_COMPLETION)
+        if command == "volume":
+            if page in ("inspect", "rm"):
+                names = repo.get_volumes_list() if repo else []
+                return (self._matching(names, current),
+                        self.NO_FILE_COMPLETION)
+            return ([], self.NO_FILE_COMPLETION)
+        if command == "network":
+            if page in ("inspect", "rm"):
+                return (self._matching(UdockerCLI.NETWORKS, current),
+                        self.NO_FILE_COMPLETION)
+            return ([], self.NO_FILE_COMPLETION)
+        if command == "manifest":
+            names = self._image_names(repo)
+            return (self._matching(names, current),
+                    self.NO_FILE_COMPLETION)
+        if command == "inspect":
+            names = self._container_names(repo) + self._image_names(repo)
+            return (self._matching(names, current),
+                    self.NO_FILE_COMPLETION)
+        if command in ("protect", "unprotect"):
+            names = self._container_names(repo) + self._image_names(repo)
+            return (self._matching(names, current),
+                    self.NO_FILE_COMPLETION)
+        if command == "run":
+            names = self._image_names(repo) + self._container_names(repo)
+            if any(arg in names for arg in args):
+                return ([], self.NO_FILE_COMPLETION)
+            return (self._matching(names, current),
+                    self.NO_FILE_COMPLETION)
+        if command in self.IMAGE_ARGS:
+            names = self._image_names(repo)
+            if command in self.ONE_IMAGE and any(arg in names
+                                                 for arg in args):
+                return ([], self.NO_FILE_COMPLETION)
+            return (self._matching(names, current),
+                    self.NO_FILE_COMPLETION)
+        if command in self.CONTAINER_ARGS:
+            names = self._container_names(repo)
+            if command in self.ONE_CONTAINER and any(arg in names
+                                                     for arg in args):
+                return ([], self.NO_FILE_COMPLETION)
+            return (self._matching(names, current),
+                    self.NO_FILE_COMPLETION)
+        return ([], self.NO_FILE_COMPLETION)
+
+    def _compose_services(self, args, page, rest, current):
+        """Service arguments of one compose command page"""
+        if page in self.COMPOSE_NO_SERVICE_PAGES:
+            return ([], self.NO_FILE_COMPLETION)
+        try:
+            names = compose.completion_services(args)
+        except (compose.ComposeError, IOError, OSError):
+            return ([], self.NO_FILE_COMPLETION)
+        if page == "scale":
+            return (self._matching([name + "=" for name in names], current),
+                    self.NO_FILE_COMPLETION)
+        if page in self.COMPOSE_ONE_SERVICE:
+            words = [word for word in rest if not word.startswith("-")]
+            if any(word in names for word in words):
+                directive = (self.FILE_COMPLETION if page in ("exec", "run")
+                             else self.NO_FILE_COMPLETION)
+                return ([], directive)
+        return (self._matching(names, current), self.NO_FILE_COMPLETION)
+
+    def _completion_candidates(self, typed, current, repo, docstrings,
+                               groups):
+        """Candidates and the shell directive for one completion request"""
+        (command, rest) = self._split_command(typed)
+        if not command:
+            if current.startswith("-"):
+                return (self._matching(self.GLOBAL_FLAGS, current),
+                        self.NO_FILE_COMPLETION)
+            return (self._matching(self._command_names(), current),
+                    self.NO_FILE_COMPLETION)
+        page = ""
+        compose_args = rest
+        if command in groups:
+            index = 0
+            while index < len(rest):
+                if rest[index] in groups[command]:
+                    break
+                index += 1
+            if index >= len(rest):
+                last = rest[-1] if rest else ""
+                if command == "compose" and last in ("-f", "--file"):
+                    return ([], self.FILE_COMPLETION)
+                if current.startswith("-"):
+                    if command == "compose":
+                        flags = self._compose_flags("")
+                    else:
+                        flags = ("--help", "-h")
+                    return (self._matching(flags, current),
+                            self.NO_FILE_COMPLETION)
+                return (self._matching(groups[command], current),
+                        self.NO_FILE_COMPLETION)
+            page = rest[index]
+            rest = rest[:index] + rest[index + 1:]
+            command = groups[command].get(page, "")
+            if not command:
+                return ([], self.NO_FILE_COMPLETION)
+        if command == "compose" and not current.startswith("-"):
+            return self._compose_services(compose_args, page, rest, current)
+        if command not in self.COMMAND_METHODS:
+            return ([], self.NO_FILE_COMPLETION)
+        if command == "completion" and not rest:
+            return (self._matching(("bash", "zsh", "fish"), current),
+                    self.NO_FILE_COMPLETION)
+        if current.startswith("--execmode="):
+            value = current.split("=", 1)[1]
+            return (["--execmode=" + mode for mode in self.EXECMODES
+                     if mode.startswith(value)], self.NO_FILE_COMPLETION)
+        for flag in self.PATH_FLAGS:
+            if current.startswith(flag + "="):
+                return ([], self.FILE_COMPLETION)
+        last = rest[-1] if rest else ""
+        if last in self.PATH_FLAG_WORDS or \
+                (command == "compose" and last == "-f"):
+            return ([], self.FILE_COMPLETION)
+        if current.startswith("-"):
+            flags = self._command_flags(command, page, docstrings)
+            return (self._matching(flags, current),
+                    self.NO_FILE_COMPLETION)
+        return self._argument_candidates(command, page, rest, current, repo)
+
+    def _complete(self, argv):
+        """Print shell completion candidates for the typed command line"""
+        current = ""
+        if argv and argv[0].startswith("--word="):
+            current = argv[0][len("--word="):]
+            argv = argv[1:]
+        Config().getconf()
+        for word in argv:
+            if word.startswith("--repo="):
+                Config.conf['topdir'] = os.path.expandvars(
+                    os.path.expanduser(word.split("=", 1)[1]))
+        local = LocalRepository()
+        repo = local if local.is_repo() else None
+        docstrings = self._command_docstrings()
+        groups = self._completion_groups(docstrings)
+        (items, directive) = self._completion_candidates(
+            list(argv), current, repo, docstrings, groups)
+        for item in items:
+            Msg().out(item)
+        Msg().out(":%d" % directive)
+        return self.STATUS_OK
+
+    @staticmethod
+    def _command_token(argv):
+        """First token that is not an option, the command name"""
+        for token in argv[1:]:
+            if token and not token.startswith("-"):
+                return token
+        return ""
+
+    def _command_docstring(self, command):
+        """Docstring of the method that implements the command"""
+        method = self.COMMAND_METHODS.get(command)
+        return (getattr(UdockerCLI, method).__doc__ or "") if method else ""
+
+    def _check_arity(self):
+        """docker's wrong argument count block, before any setup
+
+        Runs before the repository exists and before the tools install, so a
+        mistyped command line never creates state. The check is skipped when
+        the line has an option the docstring does not describe: the later
+        parse reports that as a flag error instead.
+        """
+        command = self._command_token(self.argv)
+        arity = DOCKER_ARITY.get(command)
+        if arity is None or "--help" in self.argv or "-h" in self.argv:
+            return None
+        (values, booleans) = help_page.option_kinds(
+            self._command_docstring(command))
+        tokens = self.argv[self.argv.index(command) + 1:]
+        for token in tokens:
+            if token.startswith("-") and token != "-" and \
+                    token.split("=", 1)[0] not in values | booleans:
+                return None
+        parser = CmdParser()
+        parser.parse(self.argv)
+        if values:
+            parser.declare_options(" ".join(flag + "="
+                                            for flag in sorted(values)))
+        argument_count = len(parser.get("P*") or [])
+        (minimum, maximum) = arity
+        if argument_count < minimum:
+            docker_usage_error(command, minimum, maximum)
+            return self.STATUS_ERROR
+        if maximum is not None and argument_count > maximum:
+            docker_usage_error(command, minimum, maximum)
+            return self.STATUS_ERROR
+        return None
+
+    def _unknown_flag(self, flag):
+        """Print docker's unknown flag block and return its exit status"""
+        command = self.cmdp.get("", "CMD")
+        try:
+            command_index = self.argv.index(command)
+        except ValueError:
+            command_index = 0
+        try:
+            flag_index = self.argv.index(flag)
+        except ValueError:
+            flag_index = command_index
+        docker_flag_error(command, flag,
+                          not command or flag_index < command_index)
+        return 125
+
+    @staticmethod
+    def _command_aliases(command):
+        """Group forms of a command, e.g. container ls for ps"""
+        aliases = []
+        for (group, table) in COMPAT_GROUPS.items():
+            for (sub, target) in table.items():
+                if target == [command]:
+                    aliases.append(group + " " + sub)
+        return aliases
+
+    def _help_page(self, command):
+        """docker-style help page of one command or group"""
+        if command in help_page.GROUPS:
+            return help_page.group(PROGRAM_NAME, command)
+        if command == "compose":
+            docstring = compose.do_compose.__doc__
+            return help_page.command(PROGRAM_NAME, command, docstring,
+                                     self._command_aliases(command))
+        method = self.COMMAND_METHODS.get(command)
+        docstring = getattr(UdockerCLI, method).__doc__ if method else ""
+        return help_page.command(PROGRAM_NAME, command, docstring,
+                                 self._command_aliases(command))
+
+    def _help(self, cmdp):
+        """docker help <command> or help <group> <page> prints that page"""
+        topic = [str(item) for item in (cmdp.get("P*") or [])]
+        if not topic:
+            return self.cli.do_help(cmdp)
+        if len(topic) > 1 and topic[0] in COMPAT_GROUPS:
+            target = COMPAT_GROUPS[topic[0]].get(topic[1])
+            if target:
+                topic = list(target) + topic[2:]
+        if topic[0] in help_page.GROUPS or topic[0] in self.COMMAND_METHODS:
+            Msg().out(self._help_page(topic[0]))
+            return self.STATUS_OK
+        Msg().err("unknown help topic: %s" % " ".join(topic))
+        return self.STATUS_ERROR
+
     def execute(self):
         """Command parsing and selection"""
+        if self.argv[1:2] == ["__complete"]:
+            return self._complete(self.argv[2:])
         if "--help" not in self.argv:
             self.argv, refusal, page = compat.rewrite(self.argv)
             if refusal:
@@ -191,79 +669,71 @@ class UMain(object):
                     return 125
                 return self.STATUS_ERROR
         self.argv = expand_short_flags(expand_compat_argv(self.argv))
+        status = self._check_arity()
+        if status is not None:
+            return status
         self._prepare_exec()
-        cmds = {
-            "search": self.cli.do_search, "help": self.cli.do_help,
-            "images": self.cli.do_images, "pull": self.cli.do_pull,
-            "create": self.cli.do_create, "ps": self.cli.do_ps,
-            "run": self.cli.do_run, "version": self.cli.do_version,
-            "rmi": self.cli.do_rmi, "mkrepo": self.cli.do_mkrepo,
-            "import": self.cli.do_import, "load": self.cli.do_load,
-            "export": self.cli.do_export, "clone": self.cli.do_clone,
-            "protect": self.cli.do_protect, "rm": self.cli.do_rm,
-            "name": self.cli.do_name, "rmname": self.cli.do_rmname,
-            "verify": self.cli.do_verify, "logout": self.cli.do_logout,
-            "unprotect": self.cli.do_unprotect, "rename": self.cli.do_rename,
-            "showconf": self.cli.do_showconf, "save": self.cli.do_save,
-            "inspect": self.cli.do_inspect, "login": self.cli.do_login,
-            "setup": self.cli.do_setup, "install": self.cli.do_install,
-            "tag": self.cli.do_tag, "manifest": self.cli.do_manifest,
-            "build": self.cli.do_build, "commit": self.cli.do_commit,
-            "history": self.cli.do_history, "cp": self.cli.do_cp,
-            "push": self.cli.do_push, "start": self.cli.do_start,
-            "stop": self.cli.do_stop, "restart": self.cli.do_restart,
-            "kill": self.cli.do_kill, "exec": self.cli.do_exec,
-            "logs": self.cli.do_logs, "wait": self.cli.do_wait,
-            "top": self.cli.do_top, "stats": self.cli.do_stats,
-            "diff": self.cli.do_diff, "port": self.cli.do_port,
-            "system": self.cli.do_system, "image": self.cli.do_image,
-            "prune": self.cli.do_prune, "compose": self.cli.do_compose,
-            "volume": self.cli.do_volume, "info": self.cli.do_info,
-            "network": self.cli.do_network, "events": self.cli.do_events,
-            "update": self.cli.do_update,
-            "container-prune": self.cli.do_container_prune,
-            "completion": self.cli.do_completion,
-            "pause": self.cli.do_pause, "unpause": self.cli.do_unpause,
-        }
+        cmds = {name: getattr(self.cli, method)
+                for (name, method) in self.COMMAND_METHODS.items()}
 
+        command = self.cmdp.get("", "CMD")
         if ((len(self.argv) == 1) or
                 self.cmdp.get("-h", "GEN_OPT") or
                 self.cmdp.get("--help", "GEN_OPT")):
             return self.cli.do_help(self.cmdp)
 
         if (self.cmdp.get("-V", "GEN_OPT") or
+                self.cmdp.get("-v", "GEN_OPT") or
                 self.cmdp.get("--version", "GEN_OPT")):
             return self.cli.do_version(self.cmdp)
 
-        command = self.cmdp.get("", "CMD")
+        if not command:
+            missing = self.cmdp.missing_options()
+            unknown_flags = [str(item) for item in missing
+                             if str(item).startswith("-")]
+            if unknown_flags:
+                return self._unknown_flag(unknown_flags[0])
+            if missing:
+                Msg().err("Error: syntax error at: %s" % " ".join(missing))
+                return self.STATUS_ERROR
+
+        if command == "help":
+            return self._help(self.cmdp)
         if command in cmds:
-            if self.cmdp.get("--help", "CMD_OPT"):
-                Msg().out(cmds[command].__doc__)
+            if self.cmdp.get("--help", "CMD_OPT") or (
+                    command not in ("run", "create") and
+                    self.cmdp.get("-h", "CMD_OPT")):
+                Msg().out(self._help_page(command))
                 return self.STATUS_OK
-            if command in ["version", "showconf"]:
+            if command in ["version", "showconf", "info"]:
                 return cmds[command](self.cmdp)
             if command != "install":
                 self.cli.do_install(None)
             exit_status = cmds[command](self.cmdp)  # executes command
-            if command == "create" and exit_status == self.STATUS_ERROR:
+            usage_error = getattr(self.cli, "usage_error", False)
+            if (command == "create" and exit_status == self.STATUS_ERROR and
+                    not usage_error):
                 exit_status = 125
             elif (command == "run" and exit_status == self.STATUS_ERROR and
-                  not getattr(self.cli, "container_started", False)):
+                  not getattr(self.cli, "container_started", False) and
+                  not usage_error):
                 exit_status = 125
-            if self.cmdp.missing_options():
-                Msg().err("Error: syntax error at: %s" %
-                          " ".join(self.cmdp.missing_options()))
+            missing = self.cmdp.missing_options()
+            unknown_flags = [str(item) for item in missing
+                             if str(item).startswith("-")]
+            if unknown_flags:
+                return self._unknown_flag(unknown_flags[0])
+            if missing:
+                Msg().err("Error: syntax error at: %s" % " ".join(missing))
                 return self.STATUS_ERROR
 
             return exit_status
 
-        if command in NOT_ROOTLESS:
-            Msg().err("Error:", command, "is not available rootless:",
-                      NOT_ROOTLESS[command])
-            return self.STATUS_ERROR
         if command in DAEMON_ONLY:
             Msg().err("Error:", command, "is not available rootless:",
                       DAEMON_ONLY[command])
             return self.STATUS_ERROR
-        Msg().err("Error: invalid command:", command, "\n")
+        Msg().err("%s: unknown command: %s %s\n\n"
+                  "Run '%s --help' for more information" %
+                  (PROGRAM_NAME, PROGRAM_NAME, command, PROGRAM_NAME))
         return self.STATUS_ERROR

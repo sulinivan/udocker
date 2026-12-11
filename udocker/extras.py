@@ -16,6 +16,7 @@ import posixpath
 
 from udocker.msg import Msg
 from udocker import supervisor
+from udocker.utils.portforward import parse_port_spec
 from udocker.utils.gotemplate import render as render_template
 
 
@@ -93,6 +94,20 @@ def mem_total_bytes():
             fields = line.split()
             return _int_field(fields, 1) * 1024
     return 0
+
+
+def bytes_size(num):
+    """Docker go-units BytesSize: 1024 based units and 4 significant digits"""
+    units = ("B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB", "ZiB", "YiB")
+    try:
+        num = float(num)
+    except (TypeError, ValueError):
+        num = 0.0
+    idx = 0
+    while num >= 1024.0 and idx < len(units) - 1:
+        num /= 1024.0
+        idx += 1
+    return "%.4g%s" % (num, units[idx])
 
 
 def format_size(num):
@@ -801,8 +816,65 @@ def print_system_df(localrepo, output_format=""):
     return STATUS_OK
 
 
-def prunable_containers(localrepo):
-    """Containers that are neither running nor protected"""
+def container_labels(container_dir):
+    """Labels recorded for a container, empty dict when missing"""
+    if not isinstance(container_dir, (str, bytes)):
+        return {}
+    try:
+        with open(container_dir + "/labels.json", "r") as filep:
+            labels = json.load(filep)
+    except (IOError, OSError, ValueError, TypeError):
+        return {}
+    return labels if isinstance(labels, dict) else {}
+
+
+def image_labels(localrepo, imagerepo, tag):
+    """Labels of one image tag, empty dict when missing"""
+    try:
+        if not localrepo.cd_imagerepo(imagerepo, tag):
+            return {}
+        (attributes, dummy) = localrepo.get_image_attributes()
+    except (AttributeError, OSError, TypeError, ValueError):
+        return {}
+    config = attributes.get("config") if isinstance(attributes, dict) else {}
+    labels = config.get("Labels") if isinstance(config, dict) else {}
+    return labels if isinstance(labels, dict) else {}
+
+
+def _labels_match(labels, wanted):
+    """True when every label filter matches the recorded labels"""
+    for (key, value) in wanted or []:
+        if not isinstance(labels, dict) or key not in labels:
+            return False
+        if value is not None and str(labels.get(key)) != value:
+            return False
+    return True
+
+
+def _created_epoch(container_dir):
+    """Creation time of a container, the timestamp ps reports"""
+    for name in ("container.json", "labels.json"):
+        try:
+            return os.path.getmtime(container_dir + "/" + name)
+        except (OSError, TypeError):
+            continue
+    return 0.0
+
+
+def _image_created_epoch(localrepo, imagerepo, tag):
+    """Creation time of an image tag, its directory mtime"""
+    try:
+        return os.path.getmtime(localrepo.cd_imagerepo(imagerepo, tag))
+    except (OSError, TypeError):
+        return 0.0
+
+
+def prunable_containers(localrepo, until=None, labels=None):
+    """Containers that are neither running nor protected
+
+    until is an epoch cutoff, containers created after it are kept.
+    labels is a list of (key, value or None) filters.
+    """
     result = []
     for item in localrepo.get_containers_list(False):
         container_id = item[0]
@@ -813,18 +885,35 @@ def prunable_containers(localrepo):
             continue
         if _is_running(container_dir):
             continue
+        if until is not None and _created_epoch(container_dir) >= until:
+            continue
+        if labels and not _labels_match(container_labels(container_dir),
+                                        labels):
+            continue
         result.append((container_id, container_dir))
     return result
 
 
-def prunable_images(localrepo):
-    """Image tags not used by any container and not protected"""
+def prunable_images(localrepo, dangling=True, until=None, labels=None):
+    """Image tags not used by any container and not protected
+
+    dangling follows docker: true prunes untagged images only, and this
+    repository has none; false prunes every unused tag.
+    """
+    if dangling:
+        return []
     used = used_images(localrepo)
     result = []
     for (imagerepo, tag) in localrepo.get_imagerepos():
         if imagerepo + ":" + tag in used:
             continue
         if localrepo.isprotected_imagerepo(imagerepo, tag):
+            continue
+        if until is not None and \
+                _image_created_epoch(localrepo, imagerepo, tag) >= until:
+            continue
+        if labels and not _labels_match(
+                image_labels(localrepo, imagerepo, tag), labels):
             continue
         result.append((imagerepo, tag))
     return result
@@ -846,9 +935,9 @@ def _confirm(question):
     return answer.strip().lower() in ("y", "yes")
 
 
-def _prune_containers(localrepo):
+def _prune_containers(localrepo, until=None, labels=None):
     """Delete prunable containers, return (reclaimed bytes, failures)"""
-    containers = prunable_containers(localrepo)
+    containers = prunable_containers(localrepo, until, labels)
     if not containers:
         return (0, 0)
     reclaimed = 0
@@ -865,9 +954,9 @@ def _prune_containers(localrepo):
     return (reclaimed, failures)
 
 
-def _prune_images(localrepo):
+def _prune_images(localrepo, dangling=True, until=None, labels=None):
     """Delete unused image tags, return (reclaimed bytes, failures)"""
-    images = prunable_images(localrepo)
+    images = prunable_images(localrepo, dangling, until, labels)
     if not images:
         return (0, 0)
     remove = set(imagerepo + ":" + tag for (imagerepo, tag) in images)
@@ -894,21 +983,62 @@ def _prune_images(localrepo):
     return (reclaimed, failures)
 
 
-def system_prune(localrepo, what, force=False):
-    """Prune containers, images or both"""
-    questions = {
-        "containers": "WARNING! This will remove all stopped containers. "
-                      "Are you sure you want to continue? [y/N] ",
-        "images": "WARNING! This will remove all images not used by any "
-                  "container. Are you sure you want to continue? [y/N] ",
-        "all": "WARNING! This will remove all stopped containers and unused "
-               "images. Are you sure you want to continue? [y/N] ",
-    }
-    if what not in questions:
+def prune_volumes(localrepo, names=None):
+    """Delete unused named volumes, return (reclaimed bytes, failures)"""
+    unused = names
+    if unused is None:
+        unused = [name for name in localrepo.get_volumes_list()
+                  if not localrepo.get_volume_containers(name)]
+    if not unused:
+        return (0, 0)
+    Msg().out("Deleted Volumes:")
+    reclaimed = 0
+    failures = 0
+    for name in unused:
+        size = localrepo.get_volume_size(name)
+        if size and size > 0:
+            reclaimed += size * 1024 * 1024
+        Msg().out(name)
+        if not localrepo.del_volume(name):
+            Msg().err("Error: deleting volume:", name)
+            failures += 1
+    return (reclaimed, failures)
+
+
+def _prune_question(what, all_images, dangling, volumes):
+    """The docker-style confirmation text of one prune target"""
+    if dangling is None:
+        dangling = not all_images
+    if what == "containers":
+        return ("WARNING! This will remove all stopped containers. "
+                "Are you sure you want to continue? [y/N] ")
+    if what == "images":
+        if dangling:
+            return ("WARNING! This will remove all dangling images. "
+                    "Are you sure you want to continue? [y/N] ")
+        return ("WARNING! This will remove all images not used by any "
+                "container. Are you sure you want to continue? [y/N] ")
+    removed = ["all stopped containers",
+               "all dangling images" if dangling else "all unused images"]
+    if volumes:
+        removed.append("all unused volumes")
+    return ("WARNING! This will remove " + ", ".join(removed) +
+            ". Are you sure you want to continue? [y/N] ")
+
+
+def system_prune(localrepo, what, force=False, all_images=False, dangling=None,
+                 volumes=False, until=None, labels=None):
+    """Prune containers, images or the whole system
+
+    all_images includes tagged images (docker -a), dangling follows the
+    image prune filter, volumes adds unused named volumes, until and
+    labels are the docker prune filters already parsed by the CLI.
+    """
+    if what not in ("containers", "images", "all"):
         Msg().err("Error: invalid prune target:", what)
         return STATUS_ERROR
     if not force:
-        answer = _confirm(questions[what])
+        answer = _confirm(_prune_question(what, all_images, dangling, volumes))
         if answer is None:
             Msg().err("Error: prune requires -f when stdin is not a "
                       "terminal (use -f)")
@@ -916,14 +1046,20 @@ def system_prune(localrepo, what, force=False):
         if not answer:
             Msg().out("Aborted")
             return STATUS_OK
+    if dangling is None:
+        dangling = not all_images
     reclaimed = 0
     failures = 0
     if what in ("containers", "all"):
-        (size, errors) = _prune_containers(localrepo)
+        (size, errors) = _prune_containers(localrepo, until, labels)
         reclaimed += size
         failures += errors
     if what in ("images", "all"):
-        (size, errors) = _prune_images(localrepo)
+        (size, errors) = _prune_images(localrepo, dangling, until, labels)
+        reclaimed += size
+        failures += errors
+    if what == "all" and volumes:
+        (size, errors) = prune_volumes(localrepo)
         reclaimed += size
         failures += errors
     Msg().out("Total reclaimed space:", format_size(reclaimed))
@@ -937,22 +1073,10 @@ def system_prune(localrepo, what, force=False):
 
 def parse_port(spec):
     """Parse 'host:cont', 'ip:host:cont[/proto]' into a tuple"""
-    spec = str(spec).strip()
-    if not spec:
+    parsed = parse_port_spec(spec)
+    if not parsed or not parsed[1]:
         return None
-    proto = "tcp"
-    if "/" in spec:
-        (spec, proto) = spec.rsplit("/", 1)
-    parts = spec.split(":")
-    if len(parts) < 2:
-        return None
-    host = parts[-2]
-    cont = parts[-1]
-    if not (host.isdigit() and cont.isdigit()):
-        return None
-    if not (0 < int(host) <= 65535 and 0 < int(cont) <= 65535):
-        return None
-    return (host, cont, proto.lower() or "tcp")
+    return parsed
 
 
 def ports_from_argv(argv):
@@ -998,11 +1122,17 @@ def container_ports(container_dir):
     return ports_from_argv(conf.get("argv") or [])
 
 
-def print_ports(container_dir, mapping=None):
+def _format_host_address(address):
+    """Host address with the brackets docker uses for IPv6 literals"""
+    address = address or "0.0.0.0"
+    return "[%s]" % address if ":" in address else address
+
+
+def print_ports(container_dir, mapping=None, container=""):
     """Print published ports of a container like docker port"""
     (ports, publish_all) = container_ports(container_dir)
     if publish_all:
-        Msg().out("Notice: -P ports are allocated by PRoot and cannot be "
+        Msg().err("Notice: -P ports are allocated by PRoot and cannot be "
                   "inspected", l=Msg.WAR)
     if mapping:
         wanted = str(mapping).strip()
@@ -1010,16 +1140,15 @@ def print_ports(container_dir, mapping=None):
         if "/" in wanted:
             (wanted, proto) = wanted.split("/", 1)
         matched = [port for port in ports
-                   if port[1] == wanted and port[2] == proto.lower()]
+                   if port[2] == wanted and port[3] == proto.lower()]
         if not matched:
-            Msg().err("Error: no published port:", mapping)
+            Msg().err("no public port '%s' published for %s" %
+                      (mapping, container))
             return STATUS_ERROR
         for port in matched:
-            Msg().out(port[0])
+            Msg().out("%s:%s" % (_format_host_address(port[0]), port[1]))
         return STATUS_OK
-    if not ports:
-        Msg().err("Error: no published ports for this container")
-        return STATUS_ERROR
-    for (host, cont, proto) in ports:
-        Msg().out("%s/%s -> %s" % (cont, proto, host))
+    for (address, host, cont, proto) in ports:
+        Msg().out("%s/%s -> %s:%s" % (cont, proto,
+                                      _format_host_address(address), host))
     return STATUS_OK

@@ -4,6 +4,8 @@
 import os
 import sys
 import re
+import hashlib
+import ctypes
 import json
 import fcntl
 import select
@@ -21,10 +23,107 @@ from udocker.helper.hostinfo import HostInfo
 from udocker.helper.osinfo import OSInfo
 from udocker.container.structure import ContainerStructure
 from udocker.utils.filebind import FileBind
+from udocker.utils.portforward import parse_port_spec
 from udocker.utils.mountpoint import MountPoint
 from udocker.utils.fileutil import FileUtil
+from udocker.utils import uenv as uenv_module
 from udocker.utils.uenv import Uenv
 from udocker.utils.uvolume import Uvolume
+
+
+# Runs the engine in a private user and mount namespace with the container
+# root filesystem bind mounted read-only. This is how --read-only is enforced
+# in the P and F modes, which have no mount namespace of their own.
+_READONLY_WRAPPER = r'''
+import ctypes
+import os
+import sys
+
+root = sys.argv[1]
+command = sys.argv[2:]
+libc = ctypes.CDLL(None, use_errno=True)
+CLONE_NEWUSER, CLONE_NEWNS = 0x10000000, 0x00020000
+MS_BIND, MS_REMOUNT, MS_RDONLY = 4096, 32, 1
+AT_FDCWD, AT_RECURSIVE = -100, 0x8000
+MOUNT_SETATTR, ENOSYS = 442, 38
+
+
+class MountAttr(ctypes.Structure):
+    _fields_ = [("attr_set", ctypes.c_ulonglong),
+                ("attr_clr", ctypes.c_ulonglong),
+                ("propagation", ctypes.c_ulonglong),
+                ("userns_fd", ctypes.c_ulonglong)]
+
+
+def fail(message):
+    sys.stderr.write("Error: --read-only: %s\n" % message)
+    os._exit(1)
+
+
+def mount_read_only():
+    if libc.mount(root.encode(), root.encode(), b"none", MS_BIND, None):
+        fail("cannot bind the container root filesystem")
+    attr = MountAttr(1, 0, 0, 0)          # MOUNT_ATTR_RDONLY
+    if libc.syscall(MOUNT_SETATTR, AT_FDCWD, root.encode(), AT_RECURSIVE,
+                    ctypes.byref(attr), ctypes.sizeof(attr)) == 0:
+        return
+    if ctypes.get_errno() != ENOSYS or \
+            libc.mount(b"none", root.encode(), b"none",
+                       MS_REMOUNT | MS_BIND | MS_RDONLY, None):
+        fail("cannot make the container root filesystem read-only")
+
+
+ready_r, ready_w = os.pipe()
+map_r, map_w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(ready_r)
+    os.close(map_w)
+    libc.prctl(4, 1, 0, 0, 0)
+    if libc.unshare(CLONE_NEWUSER):
+        fail("user namespaces are not available")
+    libc.prctl(4, 1, 0, 0, 0)
+    os.write(ready_w, b"x")
+    os.close(ready_w)
+    if os.read(map_r, 1) != b"y":
+        os._exit(1)
+    os.close(map_r)
+    if os.getuid() != 0:
+        fail("cannot map the user namespace")
+    if libc.unshare(CLONE_NEWNS):
+        fail("mount namespaces are not available")
+    mount_read_only()
+    try:
+        os.execvpe(command[0], command, os.environ)
+    except OSError as error:
+        sys.stderr.write("Error: cannot execute the container engine: %s\n"
+                         % error)
+        os._exit(127)
+os.close(ready_w)
+os.close(map_r)
+if os.read(ready_r, 1) != b"x":
+    os._exit(1)
+os.close(ready_r)
+for (path, data) in (("/proc/%d/uid_map" % pid, "0 %d 1\n" % os.getuid()),
+                     ("/proc/%d/setgroups" % pid, "deny"),
+                     ("/proc/%d/gid_map" % pid, "0 %d 1\n" % os.getgid())):
+    try:
+        with open(path, "w") as handle:
+            handle.write(data)
+    except OSError:
+        pass
+os.write(map_w, b"y")
+os.close(map_w)
+while True:
+    try:
+        (_, status) = os.waitpid(pid, 0)
+        break
+    except InterruptedError:
+        continue
+if os.WIFSIGNALED(status):
+    os._exit(128 + os.WTERMSIG(status))
+os._exit(os.WEXITSTATUS(status))
+'''
 
 
 class ExecutionEngineCommon(object):
@@ -46,8 +145,18 @@ class ExecutionEngineCommon(object):
     opt["env"] = Uenv()              # Environment from container
     opt["envfile"] = []              # File with environment variables
     opt["vol"] = []                  # Volumes to mount
+    opt["tmpfs"] = []                # Ephemeral writable directories
+    opt["shmsize"] = 0               # /dev/shm size in bytes (0 = default)
+    opt["readonly"] = False          # Read-only root filesystem
+    opt["nonewprivs"] = False        # No-new-privileges process flag
+    opt["capdrop"] = []              # Capabilities dropped in R modes
     opt["cpuset"] = ""               # Container CPU affinity
     opt["user"] = ""                 # User to run in the container
+    opt["uid"] = ""                  # Numeric uid of opt["user"]
+    opt["gid"] = ""                  # Numeric gid of opt["user"]
+    opt["gecos"] = ""                # Account gecos field
+    opt["home"] = ""                 # Account home directory
+    opt["shell"] = ""                # Account login shell
     opt["cwd"] = ""                  # Default dir in the container
     opt["entryp"] = ""               # Container entrypoint
     opt["cmd"] = []                  # Command to execute
@@ -55,7 +164,6 @@ class ExecutionEngineCommon(object):
     opt["domain"] = ""               # Host domainname TBD
     opt["volfrom"] = []              # Mount vol from container TBD
     opt["portsmap"] = []             # Ports mapped in container
-    opt["portsexp"] = []             # Ports exposed by container
     opt["devices"] = []              # Devices passed to container
     opt["nobanner"] = True           # Printing of startup banner (opt-in)
     opt["dns"] = []                  # DNS servers for the container
@@ -65,11 +173,21 @@ class ExecutionEngineCommon(object):
     opt["addhost"] = []              # Extra /etc/hosts entries
     opt["labels"] = []               # Container labels
     opt["ulimit"] = []               # Resource limits
+    opt["netmode"] = ""              # --network: none keeps a private netns
     opt["stopsignal"] = ""           # Signal used by stop
     opt["stoptimeout"] = None        # Seconds stop waits before KILL
 
     def __init__(self, localrepo, exec_mode):
         self.localrepo = localrepo            # LocalRepository instance
+        self.opt = dict(ExecutionEngineCommon.opt)
+        for key in ("vol", "tmpfs", "volfrom", "envfile", "portsmap",
+                    "devices", "dns", "dnssearch", "addhost",
+                    "labels", "ulimit", "novol"):
+            if isinstance(self.opt.get(key), list):
+                self.opt[key] = list(self.opt[key])
+        if isinstance(self.opt.get("env"), uenv_module.Uenv):
+            self.opt["env"] = uenv_module.Uenv(
+                {name: item for (name, item) in self.opt["env"]})
         self.container_id = ""                # Container id
         self.container_dir = ""               # Container directory
         self.container_root = ""              # ROOT of container filesystem
@@ -89,49 +207,16 @@ class ExecutionEngineCommon(object):
         """List of TCP/IP ports mapped indexed by container port"""
         indexed_portmap = {}
         for portmap in self.opt["portsmap"]:
-            pmap = portmap.split(":")
-            try:
-                host_port = int(pmap[0])
-                cont_port = int(pmap[1])
-            except (ValueError, TypeError):
-                try:
-                    host_port = int(pmap[1])
-                    cont_port = int(pmap[2])
-                except (ValueError, TypeError):
-                    host_port = None
-                    cont_port = None
-            if host_port:
-                if by_container:
-                    indexed_portmap[cont_port] = host_port
-                else:
-                    indexed_portmap[host_port] = cont_port
-        return indexed_portmap
-
-    def _check_exposed_ports(self):
-        """TCP/UDP ports < 1024 in ExposedPorts JSON metadata
-        The exposed ports format is  ExposedPorts:{ "80/tcp":{}, }
-        """
-        mapped_ports = self._get_portsmap()
-        exposes_priv = False
-        exposes_port = False
-        for port in self.opt["portsexp"]:
-            try:
-                port_number = int(port.split("/")[0])
-                exposes_port = True
-            except (ValueError, TypeError):
-                pass
+            parsed = parse_port_spec(portmap)
+            if not parsed or not parsed[1]:
+                continue
+            host_port = int(parsed[1])
+            cont_port = int(parsed[2])
+            if by_container:
+                indexed_portmap[cont_port] = host_port
             else:
-                if port_number < 1024:
-                    if port_number in list(mapped_ports.keys()):
-                        if mapped_ports[port_number] >= 1024:
-                            continue
-                    exposes_priv = True
-        if exposes_priv and HostInfo.uid != 0:
-            Msg().err("Error: this container exposes privileged TCP/IP ports")
-            return False
-        if exposes_port:
-            Msg().out("Warning: this container exposes TCP/IP ports", l=Msg.WAR)
-        return True
+                indexed_portmap[host_port] = cont_port
+        return indexed_portmap
 
     def _set_cpu_affinity(self):
         """Set the cpu affinity string for container run command"""
@@ -160,16 +245,38 @@ class ExecutionEngineCommon(object):
             return True
         return False
 
+    def _anonymous_volume_name(self, spec):
+        """Repository volume name of the anonymous volume of one binding.
+
+        The name is derived from the container and the container path, so
+        start, exec and healthchecks resolve the same volume as run.
+        """
+        seed = "%s:%s" % (self.container_id, spec)
+        return hashlib.sha256(seed.encode("utf-8")).hexdigest()
+
     def _resolve_named_volumes(self):
         """Replace named volumes with their host pathname.
 
         A volume source without a leading slash is a named volume, as in
-        docker -v name:/path. The volume is created when missing. The
-        resolved host path is an ordinary directory inside the repository,
-        so every execution mode mounts it as a plain bind mount.
+        docker -v name:/path, and a binding that names only a container
+        path is an anonymous volume, as in docker -v /path. Both are
+        created when missing. The resolved host path is an ordinary
+        directory inside the repository, so every execution mode mounts it
+        as a plain bind mount.
         """
         for index in range(len(self.opt["vol"])):
-            (host_path, cont_path) = Uvolume(self.opt["vol"][index]).split()
+            spec = self.opt["vol"][index]
+            volume = Uvolume(spec)
+            if volume.anonymous:
+                container = volume.anonymous_spec()
+                host_path = self._anonymous_volume_name(container)
+                if not self.localrepo.create_volume(host_path):
+                    Msg().err("Error: cannot create volume:", host_path)
+                    return False
+                self.opt["vol"][index] = "%s:%s" % (
+                    self.localrepo.get_volume_path(host_path), container)
+                continue
+            (host_path, cont_path) = volume.split()
             if not host_path or host_path.startswith('/'):
                 continue
             if not self.localrepo.create_volume(host_path):
@@ -226,15 +333,26 @@ class ExecutionEngineCommon(object):
                 return host_path
         return ""
 
+    @staticmethod
+    def _host_bindings(paths):
+        """Host paths that are mounted at the same path in the container
+
+        The plain form would be read as an anonymous volume (docker -v
+        /path), so the host and container paths are written explicitly.
+        """
+        return ["%s:%s" % (path, path) for path in paths]
+
     def _set_volume_bindings(self):
         """Set the volume bindings string for container run command"""
         # predefined volume bindings --sysdirs --hostauth --dri
         if not self.opt["nosysdirs"]:
-            self.opt["vol"].extend(Config.conf['sysdirs_list'])
+            self.opt["vol"].extend(
+                self._host_bindings(Config.conf['sysdirs_list']))
         if self.opt["hostauth"]:
             self.opt["vol"].extend(self.hostauth_list)
         if self.opt["dri"]:
-            self.opt["vol"].extend(Config.conf['dri_list'])
+            self.opt["vol"].extend(
+                self._host_bindings(Config.conf['dri_list']))
         home = self._get_bindhome()
         if home:
             self.opt["vol"].append(home)
@@ -431,8 +549,6 @@ class ExecutionEngineCommon(object):
 
                 self.opt["Volumes"] = \
                     container_structure.get_container_meta("Volumes", [], container_json)
-                self.opt["portsexp"].extend(
-                    container_structure.get_container_meta("ExposedPorts", [], container_json))
                 self.opt["env"].extendif(
                     container_structure.get_container_meta("Env", [], container_json))
 
@@ -739,9 +855,6 @@ class ExecutionEngineCommon(object):
         # execution mode
         # self.exec_mode = ExecutionMode(self.localrepo, self.container_id)
 
-        # check if exposing privileged ports
-        self._check_exposed_ports()
-
         # which user to use inside the container and setup its account
         if not self._setup_container_user(self.opt["user"]):
             return ""
@@ -835,14 +948,87 @@ class ExecutionEngineCommon(object):
 
     @staticmethod
     def _pty_winsize(master):
-        """Copy the terminal size of stdout to the pseudo terminal"""
+        """Copy the terminal size to the pseudo terminal
+
+        A detached container (-d) has a terminal neither on stdout nor on
+        stdin, so a sane default is applied instead of the 0x0 a fresh pty
+        starts with; attach then renders in a usable geometry.
+        """
+        winsize = None
+        for stream in (sys.stdout, sys.stdin):
+            try:
+                winsize = fcntl.ioctl(stream.fileno(),
+                                      termios.TIOCGWINSZ,
+                                      struct.pack("HHHH", 0, 0, 0, 0))
+                break
+            except (IOError, OSError, AttributeError, ValueError,
+                    struct.error):
+                winsize = None
+        if winsize is None:
+            winsize = struct.pack("HHHH", 24, 80, 0, 0)
         try:
-            winsize = fcntl.ioctl(sys.stdout.fileno(),
-                                  termios.TIOCGWINSZ,
-                                  struct.pack("HHHH", 0, 0, 0, 0))
             fcntl.ioctl(master, termios.TIOCSWINSZ, winsize)
         except (IOError, OSError, struct.error):
             pass
+
+    @staticmethod
+    def _local_winsize():
+        """(columns, rows) of the host terminal, None when there is none"""
+        for stream in (sys.stdout, sys.stdin):
+            try:
+                packed = fcntl.ioctl(stream.fileno(), termios.TIOCGWINSZ,
+                                     struct.pack("HHHH", 0, 0, 0, 0))
+                (rows, columns, dummy, dummy2) = struct.unpack("HHHH", packed)
+            except (IOError, OSError, AttributeError, ValueError,
+                    struct.error):
+                continue
+            if rows and columns:
+                return (columns, rows)
+        return None
+
+    @staticmethod
+    def _apply_winsize(master, columns, rows):
+        """Set the size of a pseudo terminal"""
+        try:
+            fcntl.ioctl(master, termios.TIOCSWINSZ,
+                        struct.pack("HHHH", rows, columns, 0, 0))
+        except (IOError, OSError, struct.error):
+            pass
+
+    def _relay_winsize(self, master, state):
+        """Forward a host or attach terminal resize to the container pty
+
+        state is a mutable dict keeping the last seen host size and the
+        last seen stamp of the resize channel written by attach.
+        """
+        size = self._local_winsize()
+        if size and size != state.get("host"):
+            state["host"] = size
+            self._apply_winsize(master, size[0], size[1])
+        path = state.get("path")
+        if not path:
+            return
+        try:
+            info = os.stat(path)
+        except OSError:
+            return
+        stamp = (info.st_mtime_ns, info.st_size)
+        if stamp == state.get("stamp"):
+            return
+        state["stamp"] = stamp
+        try:
+            with open(path, "r") as filep:
+                data = filep.read(64).strip()
+        except (IOError, OSError):
+            return
+        match = re.match(r"^(\d+)x(\d+)$", data)
+        if not match:
+            return
+        columns = int(match.group(1))
+        rows = int(match.group(2))
+        if columns and rows:
+            self._apply_winsize(master, columns, rows)
+            state["host"] = (columns, rows)
 
     def _stdin_attached(self):
         """Hand stdin to the container when -i or stdin is a terminal"""
@@ -857,14 +1043,65 @@ class ExecutionEngineCommon(object):
         except (IOError, OSError):
             return None
 
-    def _exec_command(self, cmd_l, env=None, cwd=None):
-        """Run the container command honouring -i and -t"""
-        if self.opt.get("tty"):
-            return self._exec_command_pty(cmd_l, env, cwd)
-        return self._exec_command_nopty(cmd_l, env, cwd)
+    def _no_new_privs(self):
+        """Set the no-new-privileges process flag when docker asks for it
 
-    def _exec_command_nopty(self, cmd_l, env=None, cwd=None):
+        The flag is inherited across fork and exec, so setting it on the
+        engine process covers the container tree in the P, F and S modes.
+        """
+        if not self.opt.get("nonewprivs"):
+            return
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.prctl(38, 1, 0, 0, 0) != 0:     # PR_SET_NO_NEW_PRIVS
+                Msg().out("Warning: cannot set no-new-privileges",
+                          l=Msg.WAR)
+        except (OSError, AttributeError) as error:
+            Msg().out("Warning: cannot set no-new-privileges:",
+                      str(error), l=Msg.WAR)
+
+    def _readonly_wrap(self, cmd_l):
+        """Run the engine with a read-only root filesystem when asked to"""
+        if not self.opt.get("readonly"):
+            return cmd_l
+        mode = ""
+        if self.exec_mode is not None:
+            mode = str(self.exec_mode.get_mode())
+        if mode.startswith("R"):
+            return cmd_l       # the OCI spec makes the rootfs read-only
+        if mode[:1] not in ("P", "F") or not self.container_root:
+            return cmd_l
+        runner = [sys.executable, "-c", _READONLY_WRAPPER, self.container_root]
+        return runner + list(cmd_l)
+
+    def _exec_command(self, cmd_l, env=None, cwd=None, capture=False):
+        """Run the container command honouring -i and -t"""
+        self._no_new_privs()
+        cmd_l = self._readonly_wrap(cmd_l)
+        if capture or not self.opt.get("tty"):
+            return self._exec_command_nopty(cmd_l, env, cwd, capture)
+        return self._exec_command_pty(cmd_l, env, cwd)
+
+    @staticmethod
+    def _run_captured(cmd_l, env=None, cwd=None):
+        """Run a command with captured output; returns (status, text)"""
+        try:
+            proc = subprocess.Popen(
+                cmd_l, shell=False, close_fds=False, env=env, cwd=cwd,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT)
+            (output, dummy) = proc.communicate()
+        except (OSError, ValueError) as error:
+            Msg().err("Error: executing container:", str(error))
+            return (1, str(error))
+        if not isinstance(output, str):
+            output = output.decode("utf-8", "replace")
+        return (proc.returncode, output)
+
+    def _exec_command_nopty(self, cmd_l, env=None, cwd=None, capture=False):
         """Run the container command with inherited or closed stdin"""
+        if capture:
+            return ExecutionEngineCommon._run_captured(cmd_l, env, cwd)
         stdin = self._stdin_handle()
         try:
             return subprocess.call(cmd_l, shell=False, close_fds=False,
@@ -928,11 +1165,18 @@ class ExecutionEngineCommon(object):
                 pass
         return status
 
-    @staticmethod
-    def _relay_pty(master, proc, stdin_fd=None):
-        """Relay data between a pseudo terminal and the host stdio"""
+    def _relay_pty(self, master, proc, stdin_fd=None):
+        """Relay data between a pseudo terminal and the host stdio
+
+        A host terminal resize and the size attach writes to the
+        container resize channel are applied to the pty while relaying.
+        """
         out_fd = sys.stdout.fileno()
+        state = {"host": self._local_winsize(), "path": "", "stamp": None}
+        if self.container_dir:
+            state["path"] = os.path.join(self.container_dir, "resize")
         while True:
+            self._relay_winsize(master, state)
             read_fds = [master]
             if stdin_fd is not None:
                 read_fds.append(stdin_fd)
