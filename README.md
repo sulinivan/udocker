@@ -28,8 +28,7 @@ ignored.
 
 ## Install
 
-You need Linux, Python 3.8 or newer, and either the `curl` executable or the
-pycurl module; [Requirements](#requirements) covers the rest. PRoot, runc and
+You need Linux and Python 3.8 or newer; [Requirements](#requirements) covers the rest. PRoot, runc and
 the fakechroot libraries are downloaded into `$HOME` on first use.
 
 From a checkout:
@@ -320,8 +319,9 @@ another system with real privileges.
 * Linux. The fork is developed and tested on x86_64.
 * Python 3.8 or newer.
 * A writable `HOME` directory.
-* The `curl` executable or the pycurl module, used to download images and
-  tools.
+* The `curl` executable is optional: image and tool downloads use
+  Python's standard library; curl is used instead when
+  `UDOCKER_USE_CURL_EXECUTABLE` is set or a SOCKS proxy is configured.
 * For R modes: a kernel with unprivileged user namespaces. The tools install
   `runc`.
 * For S1: Singularity or Apptainer installed on the host.
@@ -331,7 +331,7 @@ Root is not a requirement. It is refused.
 
 ## Tests
 
-The unit suite has 1027 tests across 69 files, all passing on x86_64. The
+The unit suite has 1035 tests across 70 files, all passing on x86_64. The
 tests use `unittest` and share process-global configuration, so run each file
 in its own process against a scratch home:
 

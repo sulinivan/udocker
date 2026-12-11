@@ -6204,7 +6204,7 @@ class UdockerCLI(object):
                 running += 1
         topdir = str(Config.conf['topdir'])
         arch = hostinfo.arch() or "unknown"
-        digest = hashlib.md5(("udocker:" + topdir).encode()).hexdigest()
+        digest = hashlib.sha256(("udocker:" + topdir).encode()).hexdigest()
         engine_id = "%s-%s-%s-%s-%s" % (digest[:8], digest[8:12],
                                         digest[12:16], digest[16:20],
                                         digest[20:32])

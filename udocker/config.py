@@ -158,14 +158,14 @@ class Config(object):
     # Containers execution defaults
     conf['location'] = ""      # run container in this location
 
-    # Curl settings
+    # HTTP settings
     conf['http_proxy'] = ""    # ex. socks5://user:pass@127.0.0.1:1080
     conf['timeout'] = 12       # default timeout (secs)
     conf['download_timeout'] = 30 * 60  # file download timeout (secs)
     conf['ctimeout'] = 6       # default TCP connect timeout (secs)
     conf['http_agent'] = ""
     conf['http_insecure'] = False
-    conf['use_curl_executable'] = ""  # force use of executable
+    conf['use_curl_executable'] = ""  # force the curl executable
 
     # docker hub index
     conf['dockerio_index_url'] = "https://hub.docker.com"
