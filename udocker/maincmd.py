@@ -23,7 +23,10 @@ import sys
 
 # the program tree, whatever launched us (a ~/.local/bin symlink included);
 # child processes are spawned as "python -m udocker.maincmd" from any cwd
-PROGDIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if getattr(sys, "frozen", False):
+    PROGDIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    PROGDIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.append(PROGDIR)
 PYTHONPATH = os.environ.get("PYTHONPATH", "")
 if PROGDIR not in PYTHONPATH.split(os.pathsep):
@@ -34,6 +37,7 @@ if PROGDIR not in PYTHONPATH.split(os.pathsep):
 from udocker.msg import Msg
 from udocker.umain import UMain
 from udocker.utils.fileutil import FileUtil
+from udocker.selfexec import dispatch
 
 
 def main():
@@ -63,4 +67,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if not dispatch():
+        main()

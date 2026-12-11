@@ -29,6 +29,7 @@ from collections import OrderedDict
 
 from udocker.config import Config
 from udocker.msg import Msg
+from udocker.selfexec import child_argv
 from udocker.utils.gotemplate import render as render_template
 from udocker.utils.portforward import expand_port_spec
 from udocker.utils.portforward import parse_port_spec
@@ -1953,8 +1954,8 @@ def find_compose_file(directory="."):
 
 def child_arguments(args):
     """The udocker command line used for every child process"""
-    return [sys.executable, "-m", "udocker.maincmd",
-            "--repo=" + str(Config.conf["topdir"])] + list(args)
+    return child_argv(["--repo=" + str(Config.conf["topdir"])] +
+                      list(args))
 
 
 def _terminate(proc):

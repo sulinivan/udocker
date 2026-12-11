@@ -939,6 +939,13 @@ class ExecutionEngineCommonTestCase(TestCase):
             ex_eng.exec_mode.get_mode.return_value = mode
             self.assertEqual(ex_eng._readonly_wrap(plain), plain)
 
+        from udocker.selfexec import READONLY_MARKER
+        with patch('udocker.selfexec.is_frozen', return_value=True):
+            ex_eng.exec_mode.get_mode.return_value = "P1"
+            wrapped = ex_eng._readonly_wrap(plain)
+        self.assertEqual(wrapped, [sys.executable, READONLY_MARKER,
+                                   "/tmp/root"] + plain)
+
     @patch('udocker.engine.base.Msg')
     @patch('udocker.engine.base.ctypes.CDLL')
     def test_29__no_new_privs(self, mock_cdll, mock_msg):

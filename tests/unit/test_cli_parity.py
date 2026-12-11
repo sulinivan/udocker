@@ -286,6 +286,23 @@ class CompatShimTestCase(TestCase):
         self.assertIsNone(refusal)
         self.assertEqual(argv, ["udocker", "run", "busybox"])
 
+    def test_08b_hostname_short_option(self):
+        """Test08b run -h sets the hostname like --hostname"""
+        for argv in (["udocker", "run", "-h", "webhost", "busybox"],
+                     ["udocker", "run", "-h=webhost", "busybox"],
+                     ["udocker", "run", "--hostname", "webhost", "busybox"],
+                     ["udocker", "run", "--hostname=webhost", "busybox"]):
+            rewritten, refusal, dummy = compat.rewrite(argv)
+            self.assertIsNone(refusal, argv)
+            cmdp = CmdParser()
+            cmdp.parse(rewritten)
+            holder = Mock()
+            holder.opt = {}
+            UdockerCLI._get_run_options(None, cmdp, holder)
+            self.assertEqual(holder.opt.get("hostname"), "webhost", argv)
+            self.assertEqual(cmdp.get("P1"), "busybox", argv)
+            self.assertEqual(cmdp.missing_options(), [], argv)
+
 
     def test_09_attach_flags(self):
         """Test09 attach keeps the flags udocker implements"""

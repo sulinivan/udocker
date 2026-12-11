@@ -17,6 +17,7 @@ from udocker.cli import UdockerCLI
 from udocker.cmdparser import CmdParser
 from udocker.config import Config
 from udocker import supervisor
+from udocker import __version__
 from udocker.umain import expand_compat_argv
 from udocker import manifest
 from udocker.cli import _parse_time_arg
@@ -313,7 +314,7 @@ class DockerCompatOutputTestCase(TestCase):
         self.assertEqual(status, 0)
         lines = out.splitlines()
         self.assertEqual(lines[0], "Client:")
-        self.assertEqual(lines[1], " Version:           1.3.17")
+        self.assertEqual(lines[1], " Version:           %s" % __version__)
         self.assertEqual(lines[2], " API version:       1.44")
         self.assertEqual(lines[3], " Go version:        python %s"
                          % __import__("sys").version.split()[0])
@@ -325,7 +326,7 @@ class DockerCompatOutputTestCase(TestCase):
         self.assertEqual(lines[8], "")
         self.assertEqual(lines[9], "Server: udocker")
         self.assertEqual(lines[10], " Engine:")
-        self.assertEqual(lines[11], "  Version:          1.3.17")
+        self.assertEqual(lines[11], "  Version:          %s" % __version__)
         self.assertEqual(lines[12], "  API version:      1.44"
                          " (minimum version 1.24)")
         self.assertEqual(lines[13], "  Go version:       %s" % lines[3][20:])
@@ -361,7 +362,7 @@ class DockerCompatOutputTestCase(TestCase):
             (status, out) = self._run_info_like(
                 UdockerCLI.do_version, ["udocker", flag])
             self.assertEqual(status, 0)
-            self.assertEqual(out, "udocker version 1.3.17, build abc1234\n")
+            self.assertEqual(out, "udocker version %s, build abc1234\n" % __version__)
 
     def test_07d_info_text_layout(self):
         """Test07d info prints the docker client and server layout"""
@@ -370,7 +371,7 @@ class DockerCompatOutputTestCase(TestCase):
         self.assertEqual(status, 0)
         lines = out.splitlines()
         self.assertEqual(lines[0], "Client:")
-        self.assertEqual(lines[1], " Version:    1.3.17")
+        self.assertEqual(lines[1], " Version:    %s" % __version__)
         self.assertEqual(lines[2], " Context:    default")
         self.assertEqual(lines[3], " Debug Mode: false")
         self.assertEqual(lines[4], "")
@@ -380,7 +381,7 @@ class DockerCompatOutputTestCase(TestCase):
         self.assertEqual(lines[8], "  Paused: 0")
         self.assertEqual(lines[9], "  Stopped: 0")
         self.assertEqual(lines[10], " Images: 0")
-        self.assertEqual(lines[11], " Server Version: 1.3.17")
+        self.assertEqual(lines[11], " Server Version: %s" % __version__)
         self.assertEqual(lines[12], " Storage Driver: udocker")
         self.assertEqual(lines[13], "  Repository: %s"
                          % str(Config.conf['topdir']))
@@ -404,18 +405,18 @@ class DockerCompatOutputTestCase(TestCase):
             UdockerCLI.do_info, ["udocker", "info", "--format=json"])
         self.assertEqual(status, 0)
         data = json.loads(out)
-        self.assertEqual(data["ServerVersion"], "1.3.17")
+        self.assertEqual(data["ServerVersion"], __version__)
         self.assertEqual(data["Driver"], "udocker")
         self.assertEqual(data["OSType"], "linux")
         self.assertEqual(data["Swarm"]["LocalNodeState"], "inactive")
-        self.assertEqual(data["ClientInfo"]["Version"], "1.3.17")
+        self.assertEqual(data["ClientInfo"]["Version"], __version__)
         self.assertNotIn("StorageDriver", data)
         self.assertNotIn("Volumes", data)
         (status, out) = self._run_info_like(
             UdockerCLI.do_info,
             ["udocker", "info", "-f",
              "{{.ServerVersion}} {{.ClientInfo.Context}}"])
-        self.assertEqual(out.strip(), "1.3.17 default")
+        self.assertEqual(out.strip(), "%s default" % __version__)
 
     def test_08_network(self):
         """Test08 network ls/inspect and the root-only refusal"""

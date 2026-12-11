@@ -17,6 +17,7 @@ import subprocess
 from udocker.genstr import is_genstr
 from udocker.msg import Msg
 from udocker.config import Config
+from udocker.selfexec import readonly_argv
 from udocker.engine.nvidia import NvidiaMode
 from udocker.helper.nixauth import NixAuthentication
 from udocker.helper.hostinfo import HostInfo
@@ -1071,8 +1072,7 @@ class ExecutionEngineCommon(object):
             return cmd_l       # the OCI spec makes the rootfs read-only
         if mode[:1] not in ("P", "F") or not self.container_root:
             return cmd_l
-        runner = [sys.executable, "-c", _READONLY_WRAPPER, self.container_root]
-        return runner + list(cmd_l)
+        return readonly_argv(self.container_root, cmd_l)
 
     def _exec_command(self, cmd_l, env=None, cwd=None, capture=False):
         """Run the container command honouring -i and -t"""

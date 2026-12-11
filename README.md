@@ -28,8 +28,7 @@ ignored.
 
 ## Install
 
-You need Linux, Python 3.8 or newer, and either the `curl` executable or the
-pycurl module; [Requirements](#requirements) covers the rest. PRoot, runc and
+You need Linux and Python 3.8 or newer; [Requirements](#requirements) covers the rest. PRoot, runc and
 the fakechroot libraries are downloaded into `$HOME` on first use.
 
 From a checkout:
@@ -52,6 +51,21 @@ separately when you no longer need the images and containers.
 
 `setup.py` is not a setuptools package, so `pip install` does not install
 this checkout.
+
+GitHub Actions builds standalone binary archives in `rockylinux:9`
+containers for x86_64 and aarch64 (glibc 2.34 or newer):
+
+```text
+udocker-<version>-linux-x86_64.tar.gz
+udocker-<version>-linux-aarch64.tar.gz
+```
+
+Each archive contains a single executable `udocker`: extract it and
+run `./udocker`. It bundles the Python interpreter and modules, while
+engines are still downloaded into `~/.udocker` on first use. The
+one-file binary unpacks its runtime into `$TMPDIR` (default `/tmp`) on
+every start; on hosts where `/tmp` is `noexec`, point `TMPDIR` at an
+executable directory. See `.github/workflows/binary-release.yml`.
 
 ## Quick start
 
@@ -320,8 +334,9 @@ another system with real privileges.
 * Linux. The fork is developed and tested on x86_64.
 * Python 3.8 or newer.
 * A writable `HOME` directory.
-* The `curl` executable or the pycurl module, used to download images and
-  tools.
+* The `curl` executable is optional: image and tool downloads use
+  Python's standard library; curl is used instead when
+  `UDOCKER_USE_CURL_EXECUTABLE` is set or a SOCKS proxy is configured.
 * For R modes: a kernel with unprivileged user namespaces. The tools install
   `runc`.
 * For S1: Singularity or Apptainer installed on the host.
@@ -331,7 +346,7 @@ Root is not a requirement. It is refused.
 
 ## Tests
 
-The unit suite has 1027 tests across 69 files, all passing on x86_64. The
+The unit suite has 1048 tests across 72 files, all passing on x86_64. The
 tests use `unittest` and share process-global configuration, so run each file
 in its own process against a scratch home:
 

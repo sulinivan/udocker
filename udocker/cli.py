@@ -18,6 +18,11 @@ import threading
 from getpass import getpass
 
 from udocker import __version__
+try:
+    from udocker._buildinfo import BUILD_COMMIT, BUILD_DATE
+except ImportError:
+    BUILD_COMMIT = ""
+    BUILD_DATE = ""
 
 API_VERSION = "1.44"
 MIN_API_VERSION = "1.24"
@@ -48,6 +53,7 @@ from udocker.utils import ulimits as ulimits_util
 from udocker.utils import capabilities as capabilities_util
 from udocker.utils import cpulimit
 from udocker import supervisor
+from udocker.selfexec import child_argv
 from udocker import extras
 from udocker import compose
 from udocker import manifest as manifest_lists
@@ -244,26 +250,27 @@ def _os_pretty_name():
 
 
 def _build_info():
-    """Git commit and build date of this checkout, unknown when absent"""
+    """Git commit and build date: baked at install/build, else git, else unknown"""
     if _BUILD_INFO:
         return _BUILD_INFO[0]
-    (commit, built) = ("unknown", "unknown")
+    (commit, built) = (BUILD_COMMIT or "unknown", BUILD_DATE or "unknown")
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    try:
-        env = dict(os.environ)
-        env.update({"LC_ALL": "C", "LANG": "C"})
-        proc = subprocess.Popen(
-            ["git", "-C", root, "log", "-1", "--format=%h%n%cd",
-             "--date=format:%a %b %e %H:%M:%S %Y"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            universal_newlines=True, env=env)
-        (text, dummy) = proc.communicate(timeout=2)
-        if proc.returncode == 0:
-            lines = (text or "").strip().splitlines()
-            if len(lines) >= 2:
-                (commit, built) = (lines[0], lines[1])
-    except (OSError, subprocess.SubprocessError):
-        pass
+    if commit == "unknown" or built == "unknown":
+        try:
+            env = dict(os.environ)
+            env.update({"LC_ALL": "C", "LANG": "C"})
+            proc = subprocess.Popen(
+                ["git", "-C", root, "log", "-1", "--format=%h%n%cd",
+                 "--date=format:%a %b %e %H:%M:%S %Y"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                universal_newlines=True, env=env)
+            (text, dummy) = proc.communicate(timeout=2)
+            if proc.returncode == 0:
+                lines = (text or "").strip().splitlines()
+                if len(lines) >= 2:
+                    (commit, built) = (lines[0], lines[1])
+        except (OSError, subprocess.SubprocessError):
+            pass
     _BUILD_INFO.append((commit, built,))
     return (commit, built)
 
@@ -2574,7 +2581,7 @@ class UdockerCLI(object):
                 "p2": "CMD_OPT", "p3": True
             },
             "hostname": {
-                "fl": ("--hostname=",), "act": 'R',
+                "fl": ("-h=", "--hostname="), "act": 'R',
                 "p2": "CMD_OPT", "p3": False
             },
             "addhost": {
@@ -3124,10 +3131,9 @@ class UdockerCLI(object):
             for key in list(os.environ):
                 os.environ.pop(key, None)
             os.environ.update(saved_environ)
+            cmd = child_argv(self._update_argv(monitor_argv)[1:])
             try:
-                os.execv(sys.executable,
-                         [sys.executable, "-m", "udocker.maincmd"] +
-                         self._update_argv(monitor_argv)[1:])
+                os.execv(cmd[0], cmd)
             except (OSError, ValueError):
                 pass
 
@@ -3568,7 +3574,7 @@ class UdockerCLI(object):
             return UdockerCLI.STATUS_ERROR
         try:
             subprocess.Popen(
-                [sys.executable, "-m", "udocker.maincmd"] + argv,
+                child_argv(argv),
                 stdin=subprocess.DEVNULL, stdout=logf, stderr=logf,
                 close_fds=True, start_new_session=True)
         except (OSError, ValueError) as error:
@@ -6204,7 +6210,7 @@ class UdockerCLI(object):
                 running += 1
         topdir = str(Config.conf['topdir'])
         arch = hostinfo.arch() or "unknown"
-        digest = hashlib.md5(("udocker:" + topdir).encode()).hexdigest()
+        digest = hashlib.sha256(("udocker:" + topdir).encode()).hexdigest()
         engine_id = "%s-%s-%s-%s-%s" % (digest[:8], digest[8:12],
                                         digest[12:16], digest[16:20],
                                         digest[20:32])

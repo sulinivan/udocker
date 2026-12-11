@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 
 from udocker.msg import Msg
 from udocker.config import Config
+from udocker.selfexec import child_argv
 from udocker.utils.runcenv import runc_container_id, runtime_env
 from udocker.utils.containerpath import container_realpath
 
@@ -292,7 +293,7 @@ def spawn(container_id, container_dir, argv, truncate=True, timeout=15,
     if interactive:
         stdin_fd = _open_stdin_fifo(container_dir)
     devnull = _devnull()
-    cmd = [sys.executable, "-m", "udocker.maincmd"] + list(argv)
+    cmd = child_argv(argv)
     kwargs = _popen_kwargs()
     try:
         proc = subprocess.Popen(cmd, stdin=(devnull if stdin_fd is None

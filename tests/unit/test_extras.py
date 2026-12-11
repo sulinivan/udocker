@@ -8,6 +8,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import tarfile
 import tempfile
 import time
@@ -293,7 +294,7 @@ class ExtrasTestCase(TestCase):
         os.makedirs(os.path.join(root, "sys"))
         os.makedirs(os.path.join(root, ".udocker"))
         self._write(os.path.join(root, "tmp", "prooted-1", "f"), b"x")
-        os.chmod(os.path.join(root, "tmp"), 0o1777)
+        os.chmod(os.path.join(root, "tmp"), stat.S_ISVTX | 0o777)
         os.utime(os.path.join(root, "tmp"), (1000, 1000))
 
         localrepo = Mock()
