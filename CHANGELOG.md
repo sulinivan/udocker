@@ -1,5 +1,32 @@
 # Changelog
 
+## udocker (1.4.0) - 2026-12-11
+
+First release of the sulinivan fork, built on udocker 1.3.17.
+
+* Docker 29 CLI compatibility: command groups, docker style `--help`
+  pages, docker shaped `ps`/`images` output, exit codes and the three
+  outcome policy for flags (supported, rootless alternative, explicit
+  refusal)
+* `udocker compose`: dependency order, health conditions, profiles,
+  `.env` and variable interpolation, `up`/`down`/`ps`/`logs`/`exec`
+* Dockerfile builder with a layer cache, multi-stage builds and
+  build arguments
+* Detached containers under a supervisor: restart policies, health
+  checks, `logs -f`, `exec`, `kill`, `pause`, `cp`, `commit`, `history`
+* Named volumes, registry v2 push, manifest lists, and image
+  `load`/`save` in the flat format written by docker 28 and later
+* Rootless TCP port publishing, `setup.py` installer that keeps
+  everything under `$HOME`, and no daemon, root or setuid
+
+* Repository cleanup: the upstream CI harnesses (Travis, Jenkins,
+  `.sqa`, `docker_sqaaastools`, the GitHub Actions workflow), the JOSS
+  paper and codemeta metadata, the setuptools-only `MANIFEST.in` and
+  `setup.cfg`, the unused tox/pylint/flake8/mdl configs, `conftest.py`,
+  the dead requirements files, the install tarball scripts with their
+  ansible playbook and the manuals for the upstream tool are removed;
+  `docs/logo-small.png` stays for the README
+
 ## udocker (1.3.17) - 2024-08-28
 
 * Update docker tools url location

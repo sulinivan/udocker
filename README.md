@@ -28,8 +28,7 @@ ignored.
 
 ## Install
 
-You need Linux, Python 3.8 or newer, and either the `curl` executable or the
-pycurl module; [Requirements](#requirements) covers the rest. PRoot, runc and
+You need Linux, Python 3.8 or newer, and the `curl` executable; [Requirements](#requirements) covers the rest. PRoot, runc and
 the fakechroot libraries are downloaded into `$HOME` on first use.
 
 From a checkout:
@@ -320,8 +319,7 @@ another system with real privileges.
 * Linux. The fork is developed and tested on x86_64.
 * Python 3.8 or newer.
 * A writable `HOME` directory.
-* The `curl` executable or the pycurl module, used to download images and
-  tools.
+* The `curl` executable, used to download images and the tools.
 * For R modes: a kernel with unprivileged user namespaces. The tools install
   `runc`.
 * For S1: Singularity or Apptainer installed on the host.
